@@ -12,9 +12,10 @@
   ``summary``（KPI 卡）是筛选范围整体；两者同源不同粒度，**验收禁止互相比对**。
 - NULL 与 0 分离：真实 0 返回 ``0.0``；分母为 0 / 全 NULL / 分子 NULL 返回 ``None``，
   由前端渲染 ``--``；接口绝不返回 NaN，也不用 0 伪装缺失。
-- 只读：不写 ``ops_*`` 表、不建表、不触发 ETL。CRUD 仍只由 ``jobs/ops_daily.py``
-  的 Python / CLI 层提供。
-- 两个端点就是全部 API（SPEC §1）。导出**不另开端点**：``/data?all=true`` 用一次
+- 只读：不写 ``ops_*`` 表、不建表、不触发 ETL。⛔ 写端点一律走独立的
+  ``ops_daily_write_api.py``（ADR-0022），本模块永远保持 GET + 只读；
+  ``/data`` 额外下发 ``id`` 与 ``revision``，供写端点定位行与做乐观锁。
+- 本模块两个只读端点；导出**不另开端点**：``/data?all=true`` 用一次
   独立请求取筛选**全量行**，前端按当前勾选列及顺序拼 CSV 并加 UTF-8 BOM。
 - ``/data`` 响应里的 ``monthly`` 数组是方案 C 月度趋势图的唯一数据源：按月份
   ``GROUP BY`` + 按 ``shop_type`` 拆分，**不新增第三个端点**、不受分页影响。
@@ -93,8 +94,11 @@ class OpsDailyRow(BaseModel):
 
     ``values`` 的键集合 = ``ops_metric_dict.metric_key`` 全集（19 原子 + 5 派生），
     值只能是 float 或 None；None 表示缺失 / 分母为 0，前端渲染 ``--``。
+    ``id`` 是 ``ops_shop_daily`` 主键，写端点按它定位行（ADR-0022）。
+    ⚠️ 装配处与模型必须同时声明：Pydantic 对未声明字段会静默丢弃（ai-rules §2）。
     """
 
+    id: int
     date: str
     shop: str
     shop_type: str
@@ -133,6 +137,9 @@ class OpsDailyData(BaseModel):
         summary: 当前筛选范围**整体**的 19 原子合计 + 5 派生值，供 4 张 KPI 卡使用。
         monthly: 月度汇总点（方案 C 趋势图 + 月份间环比标注），不受分页影响。
         data_through: 库内最大日期，用于页面「数据截至」标注。
+        revision: 当前全局变更号（``ops_change_log.MAX(id)``）。前端打开编辑弹层时
+            把它记下，提交时作为 ``base_revision`` 回传做乐观锁；轮询也比对它。
+            表尚不存在时降级为 0（老库兼容），不是造数。
     """
 
     total: int
@@ -142,6 +149,7 @@ class OpsDailyData(BaseModel):
     summary: dict[str, Optional[float]] = Field(default_factory=dict)
     monthly: list[OpsMonthlyPoint] = Field(default_factory=list)
     data_through: Optional[str] = None
+    revision: int = 0
 
 
 def _conn() -> sqlite3.Connection:
@@ -471,7 +479,8 @@ def get_data(
                     detail=f"全量导出共 {total} 行，超过 {_ALL_ROWS_CAP} 行上限，请缩小日期范围",
                 )
 
-            select_cols = ["date", "shop", "shop_type"] + atomic_cols
+            # id 供写端点按主键定位；派生表达式按字典动态拼，列名仍走白名单。
+            select_cols = ["id", "date", "shop", "shop_type"] + atomic_cols
             select_cols += _row_derived_exprs(pairs)
             row_sql = (
                 f"SELECT {', '.join(select_cols)} FROM ops_shop_daily{where} "
@@ -496,6 +505,9 @@ def get_data(
             # 月度趋势点与分页无关，翻页 / 全量导出请求也会带上（仅 3 行，成本可忽略）。
             # 前端每次筛选变化整体替换，翻页不会让图表闪一下或丢数据。
             monthly = _monthly_points(conn, shop)
+            # 变更号与本次查询结果同一连接读取：前端拿到的 revision 与 rows 同处一个时刻，
+            # 打开弹层后拿它当 base_revision 才不会出现「明明没改却报冲突」的假阳性。
+            revision = ops_daily.current_revision(conn)
         except sqlite3.Error as exc:
             raise HTTPException(
                 status_code=503, detail="运营数据表不可用，请先导入运营数据"
@@ -507,6 +519,7 @@ def get_data(
         page_size=effective_size,
         rows=[
             OpsDailyRow(
+                id=int(r["id"]),
                 date=str(r["date"]),
                 shop=str(r["shop"]),
                 shop_type=str(r["shop_type"]),
@@ -517,4 +530,5 @@ def get_data(
         summary=_values_from(summary_raw, metrics),
         monthly=monthly,
         data_through=through,
+        revision=revision,
     )

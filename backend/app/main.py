@@ -29,6 +29,7 @@ from .chat_api import router as chat_router
 from .inventory_api import router as inventory_router
 from .inventory_refresh import router as inventory_refresh_router
 from .ops_daily_api import router as ops_daily_router
+from .ops_daily_write_api import router as ops_daily_write_router
 
 # FRONTEND_DIST：前端 npm run build 的产物目录，生产模式下页面全部由这里提供
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -61,6 +62,10 @@ app.include_router(chat_router)
 # 店铺运营数据（/api/ops-daily/meta、/data）：只读 ops_* 表，独立页面专用。
 # 必须挂在 SPA 回退路由 /{full_path:path} 之前，否则会被吞成 index.html。
 app.include_router(ops_daily_router)
+# 店铺运营数据**写库**端点（ADR-0022：认证 / 增删改 / 变更号）：与上面的只读路由
+# 分开注册，一眼看清「哪些 ops 端点会写库」（同 ADR-0021 的库存刷新边界）。
+# ⚠️ 同样必须挂在 SPA 回退路由之前，否则 POST 之外的 GET /revision 会被吞成 index.html。
+app.include_router(ops_daily_write_router)
 
 
 # 启动钩子：确保 SQLite 表已存在（幂等）。

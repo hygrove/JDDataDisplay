@@ -4,8 +4,16 @@
 //    生产是单端口 8000 同源部署，开发时由 vite 的 proxy 转发，
 //    写死域名会让「换端口部署」或「走 https」时全部请求失败。
 import { splitSseFrames, parseSseFrame } from "./modules/chat";
-import { queryString, PAGE_SIZE } from "./modules/opsDaily";
-import type { OpsDailyData, OpsDailyMeta, OpsQuery } from "./modules/opsDaily";
+import { queryString, PAGE_SIZE, OPS_TOKEN_KEY, OPS_TOKEN_TTL_KEY } from "./modules/opsDaily";
+import type {
+  OpsAuthResult,
+  OpsDailyData,
+  OpsDailyMeta,
+  OpsQuery,
+  OpsRevision,
+  OpsWritePayload,
+  OpsWriteResult,
+} from "./modules/opsDaily";
 import type {
   BatchStatus,
   InventoryAlertsSummary,
@@ -52,17 +60,60 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
 
 /**
  * 通用 PUT 请求：与 get 相同的错误约定（非 2xx 抛 Error，message 带状态码与详情）。
+ * ``token`` 可选，供运营数据写端点带 ``X-Ops-Token``（ADR-0022）；
+ * 既有调用方不传时行为完全不变。
  *
  * @template T 期望的响应数据类型。
  * @param {string} url - 以 "/" 开头的接口路径（不含 /api 前缀）。
  * @param {unknown} body - 请求体（JSON 序列化）。
+ * @param {string} token - 可选的写操作令牌。
  * @returns {Promise<T>} 解析后的响应 JSON。
  */
-async function put<T>(url: string, body: unknown): Promise<T> {
+async function put<T>(url: string, body: unknown, token?: string): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["X-Ops-Token"] = token;
   const res = await fetch(BASE + url, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return (await res.json()) as T;
+}
+
+/**
+ * 通用 POST 请求；错误约定与 put 一致。
+ *
+ * @template T 期望的响应数据类型。
+ * @param {string} url - 以 "/" 开头的接口路径（不含 /api 前缀）。
+ * @param {unknown} body - 请求体（JSON 序列化）。
+ * @param {string} token - 可选的写操作令牌。
+ * @returns {Promise<T>} 解析后的响应 JSON。
+ */
+async function post<T>(url: string, body: unknown, token?: string): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["X-Ops-Token"] = token;
+  const res = await fetch(BASE + url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return (await res.json()) as T;
+}
+
+/**
+ * 通用 DELETE 请求；错误约定与 put 一致。
+ *
+ * @template T 期望的响应数据类型。
+ * @param {string} url - 以 "/" 开头的接口路径（不含 /api 前缀）。
+ * @param {string} token - 可选的写操作令牌。
+ * @returns {Promise<T>} 解析后的响应 JSON。
+ */
+async function del<T>(url: string, token?: string): Promise<T> {
+  const res = await fetch(BASE + url, {
+    method: "DELETE",
+    headers: token ? { "X-Ops-Token": token } : undefined,
   });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return (await res.json()) as T;
@@ -829,4 +880,100 @@ export function fetchOpsDailyMeta(signal?: AbortSignal): Promise<OpsDailyMeta> {
 export function fetchOpsDailyData(q: OpsQuery, signal?: AbortSignal): Promise<OpsDailyData> {
   const params = queryString({ ...q, page_size: q.page_size ?? PAGE_SIZE });
   return get<OpsDailyData>(`/ops-daily/data?${params}`, signal);
+}
+
+// ============================================================
+// 运营数据写操作（ADR-0022）：一次密码 + 原子列增删改 + 变更号轮询
+// ============================================================
+
+/**
+ * 读取本会话的写操作令牌。
+ *
+ * @remarks 存 sessionStorage（⛔ 不用 localStorage）：关标签页即失效，
+ * 符合「验证一次密码」；隐私模式下 sessionStorage 可能抛异常，降级为空串。
+ */
+export function getOpsToken(): string {
+  try {
+    return sessionStorage.getItem(OPS_TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 保存写操作令牌与服务端签发的有效期；存储不可用时静默降级
+ * （随后写请求会收到 401 并重新弹密码）。
+ *
+ * @remarks TTL 与令牌一起存：下次打开弹层不用重新认证也能回显「有效 5 小时」，
+ * 且 ⛔ 不在前端写死时长（它由服务端 `.env` 配置，随时可改）。
+ */
+export function setOpsToken(token: string, ttlSeconds?: number): void {
+  try {
+    sessionStorage.setItem(OPS_TOKEN_KEY, token);
+    if (Number.isFinite(ttlSeconds) && (ttlSeconds ?? 0) > 0) {
+      sessionStorage.setItem(OPS_TOKEN_TTL_KEY, String(Math.floor(ttlSeconds as number)));
+    }
+  } catch {
+    /* 隐私模式：不阻断页面，写操作会要求重新输入 */
+  }
+}
+
+/** 读取本会话令牌的有效期（秒）；没有或值非法返回 null。 */
+export function getOpsTokenTtl(): number | null {
+  try {
+    const raw = sessionStorage.getItem(OPS_TOKEN_TTL_KEY);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 清除写操作令牌与其有效期（401 / 用户主动退出编辑时调用）。 */
+export function clearOpsToken(): void {
+  try {
+    sessionStorage.removeItem(OPS_TOKEN_KEY);
+    sessionStorage.removeItem(OPS_TOKEN_TTL_KEY);
+  } catch {
+    /* 同上 */
+  }
+}
+
+/** 用密码换短期签名令牌（POST /api/ops-daily/auth）。 */
+export function authOpsDaily(password: string): Promise<OpsAuthResult> {
+  return post<OpsAuthResult>("/ops-daily/auth", { password });
+}
+
+/**
+ * 拉取全局变更号（GET /api/ops-daily/revision，公开）。
+ *
+ * @remarks 前端每 OPS_POLL_MS 轮询它；变大说明「别人改过」，触发重拉。
+ * 失败时调用方应静默重试，⛔ 不要把网络抖动变成整页错误态。
+ */
+export function fetchOpsDailyRevision(signal?: AbortSignal): Promise<OpsRevision> {
+  return get<OpsRevision>("/ops-daily/revision", signal);
+}
+
+/** 新增一行（只提交变化的原子指标 + 打开弹层时的变更号）。 */
+export function createOpsDailyRow(payload: OpsWritePayload): Promise<OpsWriteResult> {
+  return post<OpsWriteResult>("/ops-daily/rows", payload, getOpsToken());
+}
+
+/** 修改一行的原子指标。 */
+export function updateOpsDailyRow(
+  id: number,
+  payload: OpsWritePayload,
+): Promise<OpsWriteResult> {
+  return put<OpsWriteResult>(`/ops-daily/rows/${id}`, payload, getOpsToken());
+}
+
+/** 删除一行（后端会写墓碑，防止下次导入复活）。 */
+export function deleteOpsDailyRow(
+  id: number,
+  baseRevision: number,
+): Promise<OpsWriteResult> {
+  return del<OpsWriteResult>(
+    `/ops-daily/rows/${id}?base_revision=${baseRevision}`,
+    getOpsToken(),
+  );
 }
