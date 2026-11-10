@@ -61,6 +61,8 @@ export interface OpsDailyData {
   page_size: number;
   rows: OpsDailyRow[];
   summary: Record<string, number | null>;
+  /** D14：区间内有数据的天数（COUNT DISTINCT date）；旧后端响应可能没有，前端按自然日降级。 */
+  day_count?: number | null;
   /** 月度趋势点：方案 C 图表唯一数据源，不受分页影响。 */
   monthly: OpsMonthlyPoint[];
   data_through: string | null;
@@ -108,24 +110,47 @@ export function isMissing(value: number | null | undefined): boolean {
 }
 
 /**
- * 格式化一个指标值（表格与 CSV **共用同一个函数**，保证导出与屏幕逐字一致）。
+ * 给整数部分添加千位分隔符（保留负号）。
  *
  * @remarks
- * 百分比以小数存储（后端 0.075 = 7.5%），这里乘 100 并补 %；
- * 真实 0 一律显示 "0" 而不是 "0.00"，让「零」和「缺失」一眼可分。
+ * ⛔ 不用 `Intl.NumberFormat`：它会按宿主 locale 改变小数分隔符（有些 locale
+ * 用逗号当小数点），业务表格必须固定用点号。这里只处理整数部分，小数原样保留。
+ *
+ * @param intPart - 已格式化好的整数部分字符串（可带负号，不含小数点）。
+ * @returns 形如 "-1,234" / "12,345" / "80"。
+ * @example
+ * ```ts
+ * groupThousands("1234567"); // "1,234,567"
+ * groupThousands("-1234");   // "-1,234"
+ * ```
+ */
+export function groupThousands(intPart: string): string {
+  const negative = intPart.startsWith("-");
+  const digits = negative ? intPart.slice(1) : intPart;
+  const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return negative ? `-${grouped}` : grouped;
+}
+
+/** 把 "1234.50" 这类定长小数串的整数部分分组，小数部分原样保留。 */
+export function groupFixed(fixed: string): string {
+  const dot = fixed.indexOf(".");
+  if (dot < 0) return groupThousands(fixed);
+  return `${groupThousands(fixed.slice(0, dot))}${fixed.slice(dot)}`;
+}
+
+/**
+ * 导出用的基线格式化：**不带千位分隔符**。
+ *
+ * @remarks
+ * 屏幕展示用 `formatValue()`（带千分位），CSV 导出用本函数。两者数值完全一致、
+ * 只是文本表示不同；⛔ 不要把带千分位的值塞进 CSV —— 逗号会触发 `csvCell`
+ * 转义，Excel 打开后整列变成文本，求和 / 透视全部失效。
  *
  * @param value - 后端返回的数值。
  * @param metric - 对应指标的字典项；缺失时按默认 2 位小数处理。
- * @returns 展示文本；缺失返回 "--"，且 "--" 在 CSV 里原样保留。
- * @example
- * ```ts
- * formatValue(0, { unit: "元", precision: 2 } as OpsMetric);          // "0"
- * formatValue(null, { unit: "元", precision: 2 } as OpsMetric);        // "--"
- * formatValue(0.075, { unit: "%", precision: 2 } as OpsMetric);        // "7.50%"
- * formatValue(2178.9, { unit: "元", precision: 2 } as OpsMetric);      // "2178.90"
- * ```
+ * @returns 纯数值文本；缺失返回 "--"，真实 0 返回 "0"。
  */
-export function formatValue(
+export function formatCsvValue(
   value: number | null | undefined,
   metric?: Pick<OpsMetric, "unit" | "precision">,
 ): string {
@@ -134,6 +159,33 @@ export function formatValue(
   if (v === 0) return "0";
   if (metric?.unit === "%") return `${(v * 100).toFixed(2)}%`;
   return v.toFixed(metric?.precision ?? 2);
+}
+
+/**
+ * 屏幕展示格式化：在 `formatCsvValue()` 的基线上给整数部分加千位分隔符。
+ *
+ * @remarks
+ * 百分比以小数存储（后端 0.075 = 7.5%），这里乘 100 并补 %；
+ * 真实 0 一律显示 "0" 而不是 "0.00"，让「零」和「缺失」一眼可分。
+ * 表格单元格、KPI 卡共用本函数；CSV 导出走 `formatCsvValue()`。
+ *
+ * @example
+ * ```ts
+ * formatValue(0, { unit: "元", precision: 2 } as OpsMetric);          // "0"
+ * formatValue(null, { unit: "元", precision: 2 } as OpsMetric);        // "--"
+ * formatValue(0.075, { unit: "%", precision: 2 } as OpsMetric);        // "7.50%"
+ * formatValue(2178.9, { unit: "元", precision: 2 } as OpsMetric);      // "2,178.90"
+ * formatValue(326306.97, { unit: "元", precision: 2 } as OpsMetric);   // "326,306.97"
+ * ```
+ */
+export function formatValue(
+  value: number | null | undefined,
+  metric?: Pick<OpsMetric, "unit" | "precision">,
+): string {
+  const raw = formatCsvValue(value, metric);
+  if (raw === EMPTY || raw === "0") return raw;
+  if (metric?.unit === "%") return `${groupFixed(raw.slice(0, -1))}%`;
+  return groupFixed(raw);
 }
 
 /**
@@ -222,7 +274,7 @@ export function buildOpsCsv(metrics: OpsMetric[], rows: OpsDailyRow[]): string {
   for (const row of rows) {
     const cells = [row.date, row.shop, row.shop_type];
     for (const m of metrics) {
-      cells.push(formatValue(row.values[m.metric_key], byKey.get(m.metric_key)));
+      cells.push(formatCsvValue(row.values[m.metric_key], byKey.get(m.metric_key)));
     }
     lines.push(cells.map(csvCell).join(","));
   }
@@ -442,13 +494,137 @@ export function formatTrend(
   return `${sign}${(ratio * 100).toFixed(2)}%`;
 }
 
-/** KPI 卡定义：4 张卡，后两项是派生指标。 */
+/**
+ * KPI 卡定义（D14）：6 张卡**全部基于当前筛选区间**。
+ *
+ * @remarks
+ * 原本 4 张与新增 2 张的数据范围完全相同（同一个 `_where`），差别只在粒度：
+ * 前 4 张是区间合计（派生项先求和再相除），后 2 张是区间日均 / 区间加权占比。
+ * 故 `tag` 统一为「区间」，⛔ 不要只给新卡标 —— 那会让人误以为老卡是全库值。
+ * `note` 是卡内 4 字短口径；「日均」由 `kpiNote()` 补上动态天数。
+ */
 export const KPI_CARDS = [
-  { key: "sales_amount", label: "销售额", derived: false },
-  { key: "visitors", label: "访客数", derived: false },
-  { key: "conversion_rate", label: "转化率", derived: true },
-  { key: "roi", label: "ROI", derived: true },
+  { key: "sales_amount", label: "销售额", derived: false, tag: "区间", note: "区间合计" },
+  { key: "visitors", label: "访客数", derived: false, tag: "区间", note: "区间合计" },
+  { key: "conversion_rate", label: "转化率", derived: true, tag: "区间", note: "先和再除" },
+  { key: "roi", label: "ROI", derived: true, tag: "区间", note: "先和再除" },
+  { key: "avg_sales_per_day", label: "平均销售额", derived: true, tag: "区间", note: "日均" },
+  { key: "promo_cost_ratio", label: "平均推广占比", derived: true, tag: "区间", note: "加权占比" },
 ] as const;
+
+/**
+ * 日均销售额 = 区间销售额合计 ÷ 有数据天数。
+ *
+ * @remarks 分母为 0 / 缺失一律返回 null（显示 "--"），⛔ 不能退化成 0 或 Infinity。
+ */
+export function avgDailySales(
+  sales: number | null | undefined,
+  dayCount: number,
+): number | null {
+  if (isMissing(sales) || !Number.isFinite(dayCount) || dayCount <= 0) return null;
+  return (sales as number) / dayCount;
+}
+
+/**
+ * 推广费用占比 = 区间推广花费合计 ÷ 区间销售额合计。
+ *
+ * @remarks 加权 SUM/SUM，与 `promo_cost_ratio` 之外的派生指标口径一致；
+ * ⛔ 不做「逐日占比再取平均」（小额日会把均值拉高）。
+ */
+export function promoCostRatio(
+  cost: number | null | undefined,
+  sales: number | null | undefined,
+): number | null {
+  if (isMissing(cost) || isMissing(sales) || (sales as number) <= 0) return null;
+  return (cost as number) / (sales as number);
+}
+
+/** 取 KPI 卡的值：字典里已有的项直接读 summary，新增 2 项由原子合计现算。 */
+export function kpiValue(
+  cardKey: string,
+  summary: Record<string, number | null>,
+  dayCount: number,
+): number | null {
+  if (cardKey === "avg_sales_per_day") {
+    return avgDailySales(summary.sales_amount, dayCount);
+  }
+  if (cardKey === "promo_cost_ratio") {
+    return promoCostRatio(summary.promo_cost, summary.sales_amount);
+  }
+  const v = summary[cardKey];
+  return v === undefined ? null : v;
+}
+
+/**
+ * 取 KPI 卡的格式化元数据。
+ *
+ * @remarks 新增 2 项不在 `ops_metric_dict` 里，`metricsByKey.get()` 会返回 undefined；
+ * 若直接交给 `formatValue()`，13.05% 会被显示成 "0.13"、金额也会丢精度。
+ */
+export function kpiMetric(
+  cardKey: string,
+  metricsByKey: Map<string, OpsMetric>,
+): Pick<OpsMetric, "unit" | "precision"> | undefined {
+  const fromDict = metricsByKey.get(cardKey);
+  if (fromDict) return fromDict;
+  if (cardKey === "avg_sales_per_day") return { unit: "元", precision: 2 };
+  if (cardKey === "promo_cost_ratio") return { unit: "%", precision: 2 };
+  return undefined;
+}
+
+/**
+ * 区间天数：优先用后端 `COUNT(DISTINCT date)`；旧响应无该字段时按 UTC 自然日降级。
+ *
+ * @remarks
+ * 托盘服务不热重载 ⇒ 后端发版后未重启的 8000 仍返回旧结构，前端必须能正常工作。
+ * UTC 口径与 `defaultMonthRange()` 一致，避免东八区把整月算成 30/32 天。
+ */
+export function dayCountOf(
+  data: { day_count?: number | null } | null | undefined,
+  from: string,
+  to: string,
+): number {
+  const n = data?.day_count;
+  if (typeof n === "number" && Number.isFinite(n) && n > 0) return Math.floor(n);
+  const a = Date.parse(`${from}T00:00:00Z`);
+  const b = Date.parse(`${to}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return 0;
+  return Math.floor((b - a) / 86400000) + 1;
+}
+
+/** 卡内短口径文案：日均卡要带动态天数，其余静态。 */
+export function kpiNote(note: string, dayCount: number): string {
+  return note === "日均" ? `日均 ${dayCount} 天` : note;
+}
+
+/**
+ * 环比文案：成本率用「百分点差」，其余沿用相对百分比。
+ *
+ * @remarks 占比的 +0.89% 相对变化不如 +0.12 pp 直观，且成本类指标不适合绿涨红跌。
+ */
+export function formatKpiTrend(
+  cardKey: string,
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): string {
+  if (cardKey === "promo_cost_ratio") {
+    if (isMissing(current) || isMissing(previous)) return "";
+    const delta = ((current as number) - (previous as number)) * 100;
+    const sign = delta > 0 ? "+" : "";
+    return `${sign}${delta.toFixed(2)} pp`;
+  }
+  return formatTrend(current, previous);
+}
+
+/** 环比配色：成本率涨了不是利好，走中性色；其余沿用绿涨红跌。 */
+export function kpiTrendClass(
+  cardKey: string,
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): string {
+  if (cardKey === "promo_cost_ratio") return "neutral";
+  return trendClass(current, previous);
+}
 
 /**
  * 生成默认勾选列：字典全选（2026-11-08 D7）。

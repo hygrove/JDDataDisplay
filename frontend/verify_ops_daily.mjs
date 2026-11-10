@@ -1,7 +1,8 @@
 // 验证店铺运营数据页的展示判定纯函数（frontend/src/modules/opsDaily.ts）。
 //
-// 判定与渲染分离（ai-rules §5）：表格 / KPI 卡 / CSV 导出共用同一份格式化与判定，
+// 判定与渲染分离（ai-rules §5）：表格 / KPI 卡共用展示格式化，CSV 导出共用数值基线，
 // 这里把行为锁死，避免「页面上正常、导出里把 null 写成 0.00」这类静默漂移。
+// D14：屏幕带千分位、CSV 保持纯数值（Excel 仍可求和），两者语义一致性由断言守住。
 // 运行：npm run verify:ops
 import {
   EMPTY,
@@ -21,7 +22,18 @@ import {
   exportPages,
   formatTrend,
   formatValue,
+  formatCsvValue,
   formatWan,
+  groupThousands,
+  groupFixed,
+  avgDailySales,
+  promoCostRatio,
+  dayCountOf,
+  kpiValue,
+  kpiMetric,
+  kpiNote,
+  formatKpiTrend,
+  kpiTrendClass,
   flattenGroupedMetrics,
   groupMetricsForDisplay,
   METRIC_GROUPS,
@@ -60,10 +72,28 @@ eq(isMissing(0), false, "0 不是缺失");
 eq(formatValue(null, { unit: "元", precision: 2 }), EMPTY, "null 显示 --");
 eq(formatValue(undefined, { unit: "元", precision: 2 }), EMPTY, "undefined 显示 --");
 eq(formatValue(0, { unit: "元", precision: 2 }), "0", "真实 0 显示 0 而非 0.00");
-eq(formatValue(2178.9, { unit: "元", precision: 2 }), "2178.90", "金额两位小数");
+eq(formatValue(2178.9, { unit: "元", precision: 2 }), "2,178.90", "金额两位小数 + 千分位");
 eq(formatValue(80, { unit: "人", precision: 0 }), "80", "计数零位小数");
 eq(formatValue(0.075, { unit: "%", precision: 2 }), "7.50%", "比率小数转百分比");
 eq(formatValue(0, { unit: "%", precision: 2 }), "0", "零比率仍显示 0");
+
+// ---- D14：千位分隔符（屏幕带分组、CSV 保持可计算纯数值） ----
+eq(groupThousands("1234567"), "1,234,567", "整数千分位");
+eq(groupThousands("-1234"), "-1,234", "负数千分位保留负号");
+eq(groupThousands("80"), "80", "不足四位不分组");
+eq(groupFixed("1234.50"), "1,234.50", "小数部分不参与分组");
+eq(formatValue(326306.97, { unit: "元", precision: 2 }), "326,306.97", "大额金额千分位");
+eq(formatValue(40883, { unit: "人", precision: 0 }), "40,883", "计数类千分位");
+eq(formatValue(-1234567.891, { unit: "元", precision: 2 }), "-1,234,567.89", "负大额金额千分位");
+eq(formatValue(999.99, { unit: "元", precision: 2 }), "999.99", "不足千位不加逗号");
+eq(formatValue(12.345, { unit: "%", precision: 2 }), "1,234.50%", "超 1000% 的比率也分组");
+eq(formatCsvValue(326306.97, { unit: "元", precision: 2 }), "326306.97", "CSV 导出保持纯数值");
+eq(formatCsvValue(0.075, { unit: "%", precision: 2 }), "7.50%", "CSV 百分比基线不变");
+eq(
+  formatValue(326306.97, { unit: "元", precision: 2 }).replace(/,/g, ""),
+  formatCsvValue(326306.97, { unit: "元", precision: 2 }),
+  "展示去掉逗号后与导出逐字一致（数值语义等价）",
+);
 
 // ---- 查询串：from/to 必填，默认分页锁死 50 行 ----
 const qs = queryString({ from: "2026-08-01", to: "2026-10-31" });
@@ -104,6 +134,14 @@ eq(lines[0], "日期,店铺,类型,销售额,访客数", "CSV 表头列序 = 勾
 eq(lines[1], "2026-08-01,A店,pop,100.00,0", "真实 0 导出为 0 不是 --");
 eq(lines[2].includes(`${EMPTY},12`), true, "缺失值导出 -- 原样保留");
 eq(buildOpsCsv(cols, []).split("\r\n").length, 1, "空数据只出表头");
+const bigCsv = buildOpsCsv(cols, [
+  { date: "2026-08-03", shop: "C店", shop_type: "pop", values: { sales_amount: 326306.97, visitors: 40883 } },
+]);
+eq(
+  bigCsv.split("\r\n")[1],
+  "2026-08-03,C店,pop,326306.97,40883.00",
+  "CSV 大数值不含千分位逗号（Excel 打开仍是可计算数值）",
+);
 
 // ---- D13：默认整月自然段（不是滚动 30 天） ----
 // 库里 max(date)=2026-10-31 ⇒ 默认落在 2026-10，给的是 10/01~10/31 而非 10/02~10/31
@@ -151,10 +189,42 @@ eq(formatTrend(120, 100), "+20.00%", "环比文案带正号");
 eq(formatTrend(80, 100), "-20.00%", "环比文案带负号");
 eq(formatTrend(100, null), "", "上期缺失无环比文案");
 
-// ---- KPI 卡：4 张、后两张派生 ----
-eq(KPI_CARDS.length, 4, "4 张 KPI 卡");
-eq(KPI_CARDS.filter((c) => c.derived).length, 2, "2 张派生卡");
-eq(KPI_CARDS.map((c) => c.key), ["sales_amount", "visitors", "conversion_rate", "roi"], "KPI 卡 key");
+// ---- D14 KPI 卡：6 张、统一「区间」标签 ----
+eq(KPI_CARDS.length, 6, "6 张 KPI 卡");
+eq(KPI_CARDS.filter((c) => c.derived).length, 4, "4 项需计算（2 派生 + 2 新增）");
+eq(
+  KPI_CARDS.map((c) => c.key),
+  ["sales_amount", "visitors", "conversion_rate", "roi", "avg_sales_per_day", "promo_cost_ratio"],
+  "KPI 卡 key",
+);
+eq(KPI_CARDS.every((c) => c.tag === "区间"), true, "6 张卡统一区间标签（原本 4 张同样按筛选区间聚合）");
+
+// ---- D14：区间均值卡纯函数（分母、NULL、降级、配色） ----
+eq(avgDailySales(326306.97, 31), 326306.97 / 31, "日均销售额 = 合计 ÷ 天数");
+eq(avgDailySales(100, 0), null, "天数为 0 返回 null 而非 0");
+eq(avgDailySales(null, 31), null, "销售额缺失返回 null");
+eq(promoCostRatio(42593.75, 326306.97), 42593.75 / 326306.97, "推广占比 = 花费 ÷ 销售额（加权）");
+eq(promoCostRatio(10, 0), null, "销售额为 0 返回 null");
+eq(dayCountOf({ day_count: 31 }, "2026-10-01", "2026-10-31"), 31, "优先用后端 day_count");
+eq(dayCountOf(undefined, "2026-10-01", "2026-10-31"), 31, "旧响应降级为自然日 31 天");
+eq(dayCountOf(null, "2026-09-01", "2026-09-30"), 30, "降级：9 月 30 天");
+eq(dayCountOf(null, "2026-10-31", "2026-10-01"), 0, "倒挂区间返回 0");
+eq(kpiValue("avg_sales_per_day", { sales_amount: 310 }, 10), 31, "kpiValue 日均");
+eq(kpiValue("promo_cost_ratio", { promo_cost: 50, sales_amount: 200 }, 10), 0.25, "kpiValue 占比");
+eq(kpiValue("sales_amount", { sales_amount: 100 }, 10), 100, "kpiValue 字典项直读");
+eq(kpiValue("unknown", {}, 10), null, "kpiValue 未知 key 返回 null");
+const km = new Map();
+eq(kpiMetric("promo_cost_ratio", km)?.unit, "%", "新卡百分比单位不依赖字典");
+eq(kpiMetric("avg_sales_per_day", km)?.precision, 2, "新卡金额两位小数");
+eq(kpiMetric("sales_amount", km) === undefined, true, "字典项仍由字典提供单位");
+eq(kpiNote("日均", 31), "日均 31 天", "日均卡口径带动态天数");
+eq(kpiNote("加权占比", 31), "加权占比", "其余口径静态");
+eq(formatKpiTrend("promo_cost_ratio", 0.1305, 0.1294), "+0.11 pp", "成本率环比用百分点差");
+eq(formatKpiTrend("sales_amount", 120, 100), "+20.00%", "金额卡沿用相对百分比");
+eq(formatKpiTrend("promo_cost_ratio", null, 0.1), "", "本期缺失无环比文案");
+eq(kpiTrendClass("promo_cost_ratio", 0.14, 0.12), "neutral", "成本率上涨不染绿色");
+eq(kpiTrendClass("avg_sales_per_day", 80, 100), "down", "日均销售额仍绿涨红跌");
+eq(kpiTrendClass("sales_amount", 120, 100), "up", "原卡配色不变");
 
 // ---- 默认勾选 = 字典全选（2026-11-08 D7）----
 const fakeDict = [

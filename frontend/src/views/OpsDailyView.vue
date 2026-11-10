@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 店铺运营数据页（方案 A+B+C 图表）：B 指标矩阵打底 + A 顶部 4 张 KPI 卡 +
+// 店铺运营数据页（方案 A+B+C 图表）：B 指标矩阵打底 + A 顶部 6 张 KPI 卡 +
 // C 月度销售额趋势（按店铺类型拆解 + 月份之间环比徽章）。
 // ⚠️ 表头是双层：第一行六组业务域组名（colspan），第二行指标名；派生公式走中文 title 悬停（D7）。
 //    组内列序由 METRIC_GROUPS 配置决定，orderMetricsForDisplay 仍作成员来源（分母锚点），
@@ -36,13 +36,17 @@ import {
   orderMetricsForDisplay,
   resolveDefaultShop,
   shopTypeLabel,
-  formatTrend,
+  dayCountOf,
+  formatKpiTrend,
   formatValue,
   isMissing,
+  kpiMetric,
+  kpiNote,
+  kpiTrendClass,
+  kpiValue,
   previousMonthRange,
   shouldCloseMetricPanel,
   spanMom,
-  trendClass,
   type OpsDailyMeta,
   type OpsDailyRow,
   type OpsMetric,
@@ -64,6 +68,12 @@ const meta = ref<OpsDailyMeta | null>(null);
 const rows = shallowRef<OpsDailyRow[]>([]);
 const summary = shallowRef<Record<string, number | null>>({});
 const prevSummary = shallowRef<Record<string, number | null>>({});
+/**
+ * D14：本期 / 上期「区间内有数据天数」。后端未重启时响应无 day_count，
+ * 由 dayCountOf() 按 UTC 自然日降级（见 opsDaily.ts），页面照常可用。
+ */
+const dayCount = ref(0);
+const prevDayCount = ref(0);
 // 方案 C 月度趋势点：只有月份数那么多行（当前 3 行），整体替换即可，翻页不重建。
 const monthly = shallowRef<OpsMonthlyPoint[]>([]);
 const total = ref(0);
@@ -149,6 +159,27 @@ const metricsByKey = computed(() => {
   for (const m of meta.value?.metrics ?? []) map.set(m.metric_key, m);
   return map;
 });
+
+/**
+ * D14：6 张 KPI 卡的展示数据。取值 / 判定全在纯函数层算完，模板只渲染字符串。
+ *
+ * @remarks 新增 2 项不在字典里，单位由 kpiMetric() 兜底（否则 13.05% 会显示成 "0.13"）。
+ */
+const kpiRows = computed(() =>
+  KPI_CARDS.map((card) => {
+    const cur = kpiValue(card.key, summary.value, dayCount.value);
+    const prev = kpiValue(card.key, prevSummary.value, prevDayCount.value);
+    return {
+      key: card.key,
+      label: card.label,
+      tag: card.tag,
+      valueText: formatValue(cur, kpiMetric(card.key, metricsByKey.value)),
+      trendText: formatKpiTrend(card.key, cur, prev) || "暂无上期数据",
+      trendCls: kpiTrendClass(card.key, cur, prev),
+      noteText: kpiNote(card.note, dayCount.value),
+    };
+  }),
+);
 
 /**
  * 当前勾选的原始列：勾选只决定「有哪些列」，最终列序交给分组投影决定。
@@ -297,6 +328,8 @@ async function loadData(): Promise<void> {
     rows.value = cur.rows;
     summary.value = cur.summary;
     prevSummary.value = prevData.summary;
+    dayCount.value = dayCountOf(cur, q.from, q.to);
+    prevDayCount.value = dayCountOf(prevData, prev.from, prev.to);
     total.value = cur.total;
     // 月度点只取本期请求的：上期请求带的是上一段区间的 monthly，用它会画错趋势。
     monthly.value = cur.monthly ?? [];
@@ -380,7 +413,8 @@ function toggleKey(key: string): void {
  * @remarks
  * ⛔ 不用 `all=true` 单次拉全量 JSON：数据量增长后会同时打爆后端内存与浏览器主线程。
  * 分批 500 行、并发 4 路，单次响应恒定；导出期间禁用按钮防重复点击。
- * CSV 单元格与表格共用 formatValue，`--` 原样保留。
+ * CSV 单元格走 formatCsvValue（纯数值、无千分位），表格走 formatValue（带千分位），
+ * 两者数值语义一致；`--` 在两处都原样保留。
  */
 async function exportCsv(): Promise<void> {
   if (exporting.value || !meta.value || !visibleMetrics.value.length) return;
@@ -573,20 +607,25 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section class="od-kpis" aria-label="核心指标">
-        <div v-for="card in KPI_CARDS" :key="card.key" class="od-kpi" :data-testid="`ops-kpi-${card.key}`">
-          <div class="od-kpi-label">
-            {{ card.label }}
-            <span v-if="card.derived" class="od-tag">计算</span>
-          </div>
-          <div class="od-kpi-value">
-            {{ formatValue(summary[card.key], metricsByKey.get(card.key)) }}
-          </div>
-          <div
-            class="od-kpi-trend"
-            :class="`trend-${trendClass(summary[card.key], prevSummary[card.key])}`"
-          >
-            {{ formatTrend(summary[card.key], prevSummary[card.key]) || "暂无上期数据" }}
+      <section class="od-kpi-section" aria-label="核心指标">
+        <div class="od-kpi-cap">
+          <span class="od-kpi-cap-t">核心指标</span>
+          <span class="od-kpi-range">{{ from }} ~ {{ to }}</span>
+          <span class="od-kpi-cap-d">
+            全部 {{ kpiRows.length }} 项均按当前筛选区间计算 · 前 4 项为区间合计（转化率 / ROI 先求和再相除），后 2 项为区间日均 / 区间加权占比 · 共 {{ dayCount }} 天
+          </span>
+        </div>
+        <div class="od-kpis">
+          <div v-for="card in kpiRows" :key="card.key" class="od-kpi" :data-testid="`ops-kpi-${card.key}`">
+            <div class="od-kpi-label">
+              {{ card.label }}
+              <span class="od-tag">{{ card.tag }}</span>
+            </div>
+            <div class="od-kpi-value">{{ card.valueText }}</div>
+            <div class="od-kpi-trend" :class="`trend-${card.trendCls}`">
+              <span>{{ card.trendText }}</span>
+              <span class="od-kpi-note">{{ card.noteText }}</span>
+            </div>
           </div>
         </div>
       </section>
@@ -1044,52 +1083,97 @@ onBeforeUnmount(() => {
   outline-offset: 2px;
 }
 
+/* ===== D14：6 张 KPI 卡 + 统一「区间」标签 =====
+   ⛔ 用固定 6 列而非 auto-fit：auto-fit 的列数由容器宽度算出，1366 宽时只排 5 列，
+   第 6 张会孤零零掉到第二行第一列、右侧留大片空白（Edge 真浏览器实测）。
+   固定列数 + 视口断点降级 ⇒ 窄屏是整齐的 3+3 / 2+2+2。 */
+.od-kpi-section { margin-bottom: 14px; }
+.od-kpi-cap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 7px;
+  font-size: calc(11.5px * var(--font-scale));
+  color: var(--color-text-5);
+}
+.od-kpi-cap-t { font-weight: 700; color: var(--color-text-strong); letter-spacing: 0.5px; }
+.od-kpi-range {
+  font-size: calc(11px * var(--font-scale));
+  font-weight: 700;
+  color: var(--color-brand-dark);
+  background: var(--color-brand-tint);
+  border: 1px solid var(--color-brand-border-2);
+  border-radius: var(--radius-xs);
+  padding: 1px 7px;
+  font-variant-numeric: tabular-nums;
+}
+.od-kpi-cap-d { color: var(--color-text-5); }
 .od-kpis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-  margin-bottom: 14px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
 }
 .od-kpi {
   /* KPI 卡用中性底：主蓝每页 ≤1 处，留给导出按钮 */
   background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  padding: 14px 16px;
+  padding: 10px 12px;
   box-shadow: 0 1px 2px rgb(15 23 42 / 4%);
+  /* grid item 必须显式 min-width:0，否则带千分位的宽数字会把列撑破（ai-rules §5） */
+  min-width: 0;
 }
 .od-kpi-label {
-  font-size: calc(12.5px * var(--font-scale));
+  font-size: calc(12px * var(--font-scale));
   color: var(--color-text-5);
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 .od-tag {
-  font-size: calc(10px * var(--font-scale));
-  padding: 1px 5px;
+  font-size: calc(9.5px * var(--font-scale));
+  padding: 0 5px;
   color: var(--color-brand-dark);
   background: var(--color-brand-tint);
   border: 1px solid var(--color-brand-border-2);
   border-radius: var(--radius-xs);
 }
 .od-kpi-value {
-  margin-top: 8px;
-  font-size: calc(24px * var(--font-scale));
+  margin-top: 6px;
+  font-size: calc(20px * var(--font-scale));
   font-weight: 700;
   color: var(--color-text-strong);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .od-kpi-trend {
-  margin-top: 5px;
-  font-size: calc(12px * var(--font-scale));
+  margin-top: 4px;
+  font-size: calc(11.5px * var(--font-scale));
   color: var(--color-text-5);
   font-variant-numeric: tabular-nums;
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
+}
+.od-kpi-note {
+  font-size: calc(10.5px * var(--font-scale));
+  color: var(--color-text-5);
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 /* D3 绿涨红跌：沿用全局 --color-up / --color-down，零新增令牌 */
 .od-kpi-trend.trend-up { color: var(--color-up); }
 .od-kpi-trend.trend-down { color: var(--color-down); }
 .od-kpi-trend.trend-flat { color: var(--color-text-5); }
+/* D14：成本率上涨不是利好 ⇒ 中性色；口径小字始终用弱化令牌 */
+.od-kpi-trend.trend-neutral { color: var(--color-text-5); }
+.od-kpi-trend .od-kpi-note { color: var(--color-text-5); }
+@media (max-width: 1200px) { .od-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 900px) { .od-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* ===== 方案 C：月度销售额趋势 + 月份之间环比徽章 =====
    颜色只用页面局部已有的蓝令牌与全局 --color-up / --color-down，

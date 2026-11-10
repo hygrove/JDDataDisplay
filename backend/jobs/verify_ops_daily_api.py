@@ -169,6 +169,32 @@ def main() -> int:
     data = r.json()
     check(data.get("total") == 1564, f"total = 1564（实为 {data.get('total')}）")
     check(len(data.get("rows", [])) == 50, "默认每页 50 行（SPEC §4.1 性能契约）")
+    # D14：day_count 是「区间内有数据的天数」，⛔ 不是行数。用 DB 独立重算，
+    # 并证明全部店铺时两者不等（total = 天数 × 店数），单店时才相等。
+    with closing(ops_daily.get_conn()) as conn:
+        expect_days = conn.execute(
+            "SELECT COUNT(DISTINCT date) FROM ops_shop_daily "
+            "WHERE date >= ? AND date <= ?",
+            ("2026-08-01", "2026-10-31"),
+        ).fetchone()[0]
+        sample_shop = conn.execute(
+            "SELECT shop FROM ops_shop_daily LIMIT 1"
+        ).fetchone()[0]
+    check(
+        data.get("day_count") == expect_days,
+        f"day_count = {expect_days}（实为 {data.get('day_count')}）",
+    )
+    check(
+        data.get("day_count") != data.get("total"),
+        "day_count 是天数、不等于 total 行数",
+    )
+    single = client.get(
+        "/api/ops-daily/data", params={**base, "shop": sample_shop, "page_size": 1}
+    ).json()
+    check(
+        single.get("day_count") == single.get("total"),
+        "单店筛选时 day_count == total（每天一行）",
+    )
     keys = {m["metric_key"] for m in metrics}
     check(
         all(set(row["values"]) == keys for row in data["rows"]),

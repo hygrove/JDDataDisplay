@@ -130,7 +130,9 @@ class OpsDailyData(BaseModel):
         total: 过滤后的总行数（不是当页行数）。
         page / page_size: 分页信息；``all=true`` 时 page_size 等于 total。
         rows: 当页（或全量）行。
-        summary: 当前筛选范围**整体**的 19 原子合计 + 5 派生值，供 4 张 KPI 卡使用。
+        summary: 当前筛选范围**整体**的 19 原子合计 + 5 派生值，供 6 张 KPI 卡使用。
+        day_count: 筛选范围内有数据的天数（COUNT DISTINCT date），供「日均销售额」作分母；
+            后端未重启时旧响应无此字段，前端按自然日天数降级（见 opsDaily.ts:dayCountOf）。
         monthly: 月度汇总点（方案 C 趋势图 + 月份间环比标注），不受分页影响。
         data_through: 库内最大日期，用于页面「数据截至」标注。
     """
@@ -140,6 +142,7 @@ class OpsDailyData(BaseModel):
     page_size: int
     rows: list[OpsDailyRow] = Field(default_factory=list)
     summary: dict[str, Optional[float]] = Field(default_factory=dict)
+    day_count: int = Field(default=0, ge=0)
     monthly: list[OpsMonthlyPoint] = Field(default_factory=list)
     data_through: Optional[str] = None
 
@@ -236,6 +239,9 @@ def _summary_exprs(
     （1/1=100% 与 1/100=1% 平均是 50.5%，真实是 2/101≈2%）。
     """
     exprs = [f"SUM({col}) AS {col}" for col in atomic_cols]
+    # D14：区间内有数据的自然天数（COUNT DISTINCT date），⛔ 不是行数——
+    # 全部店铺时 total = 天数 × 店数，「平均销售额」的分母必须是天数。
+    exprs.append("COUNT(DISTINCT date) AS day_count")
     exprs.extend(
         f"CASE WHEN SUM({den}) > 0 THEN SUM({num}) / SUM({den}) END AS {key}"
         for key, (num, den) in pairs.items()
@@ -515,6 +521,7 @@ def get_data(
             for r in raw_rows
         ],
         summary=_values_from(summary_raw, metrics),
+        day_count=int(summary_raw.get("day_count") or 0),
         monthly=monthly,
         data_through=through,
     )
