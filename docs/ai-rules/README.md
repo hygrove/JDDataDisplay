@@ -62,6 +62,13 @@
 - **推论**：⛔ **不要把「长表只增不减」套到快照表上**，也别把快照表的删旧策略套到长表上。判据是「这张表是不是快照表」，不是「项目里有没有 DELETE」。
 - **论据**：`docs/adr/0015-inventory-snapshot-retention.md`（保留口径、删除顺序自愈论证、与 ADR-0006 回收站语义的边界）。
 
+### 1.6 运营数据写端点必须复用既有 CRUD 函数
+
+- **约束**：网页写操作只调 `ops_daily.insert_row` / `update_row` / `delete_row`，⛔ 不写裸 `UPDATE ops_shop_daily SET ...`。
+- **为什么**：这三个函数自动置 `is_manual = 1`（人工修订跨次导入存活）、删除自动登记墓碑（不会被导入「复活」）。绕过它们会让人工值被下次导入悄悄改回，**零报错**。`metrics` 的键还要过 `ATOMIC_KEYS` 白名单：5 个派生指标是 `SUM/SUM` 现算、不落库，写了也白写。
+- **怎么验证**：`python -m backend.jobs.verify_ops_daily_write_api`（66 断言，含 `is_manual` / 墓碑 / 派生列拒绝 / 409 乐观锁）。
+- **论据**：`docs/adr/0022-ops-daily-crud-sync.md`。
+
 ---
 
 ## 2. 单一事实来源（SSOT）
@@ -104,6 +111,8 @@
 
 - 🔴 **每晚23:15 计划任务（`JDViz_DailyRefresh`，SYSTEM）跑的是工作区代码，不是某个 commit** → 未提交的半成品会被当晚任务直接吃到。改动要么尽快提交，要么当天别留半成品过夜。
 - 🔴 **托盘服务不热重载**：服务进程已把模块载入 `sys.modules`，`POST /api/refresh` 仍在旧代码上跑。验证后端改动要么**重启服务**（启停权归用户），要么用**新进程**直跑（如 `python -m backend.jobs.run_batch`）。
+- 🔴 **运营数据写密码设在仓库根 `.env` 本地文件**：键名 `JD_OPS_WRITE_PASSWORD`（ADR-0022 决策修订，2026-11-09）。`.env` 已被 `.gitignore:65` 忽略，入仓的是空键模板 `.env.example`；⛔ 代码内**无默认密码**、不进 public 仓库。环境变量同名键可**覆盖**文件（容器 / CI / 临时预览用），也可通过 `JD_OPS_PASSWORD_FILE` 改文件路径。两边都没配 ⇒ 所有写端点 503、`/revision` 返回 `write_enabled=false`、前端隐藏编辑入口（⛔ 绝不「没配就放行」）。**改 `.env` 无需重启**：`_password()` 每次请求读文件，改完下次请求生效、旧令牌立即失效；⚠️ 但改**代码**仍要按上一条重启服务（不热重载）。⛔ 文件只准放仓库根：放进 `frontend/dist` 会被 SPA 回退当静态文件直接下载。⚠️ 单端口 HTTP 无 TLS，密码明文传输，仅限内网 / 本机部署。
+- 🔴 **写令牌有效期默认 5 小时（18000 秒）**（ADR-0022 修订二，2026-11-10）：`JD_OPS_TOKEN_TTL` 与密码同一套优先级（环境变量 > 同一份 `.env` > 代码默认），**每次签发时现读**，改文件免重启；非法值跳过该来源、下限 60 秒，⛔ 不在导入期 `int(...)`（附录 A 踩过服务起不来）。⚠️ 只管**同一个标签页**：令牌存 `sessionStorage`，关/换标签页仍需重新验证，⛔ 别为「少输一次」擅自改 `localStorage`。⚠️ 前端**不硬编码「5 小时」**，时长由 `/auth` 的 `ttl_seconds` 下发、`formatOpsTokenTtl()` 回显，否则配置一改界面就说谎。
 - ⚠️ 托盘日志文件名在导入期按"启动日"定死 → 查"今天"的访问日志要按**服务启动日**找文件。
 - 🔴 **organize 生产开关设在调度链路，不在服务进程**：开关 `JD_ORGANIZE ∈ off|dry-run|on`（默认 `dry-run`）写在 `scripts/refresh_daily.ps1` 的纯 ASCII 环境变量里（用户/交互式环境变量对 SYSTEM 任务无效）。详见 `docs/organize-go-live.md`。
 
@@ -193,7 +202,8 @@
 
 ### 后端 · ops-daily 独立断言（⛔ 不用 pytest，独立 `__main__` 入口）
 - `python -m backend.jobs.verify_ops_daily`（**48 断言**，临时库）：表结构 / 指标字典 / 1564 行导入 / NULL 与 0 / 8-9 月源真值重算 / 10 月假零 / 幂等 / 增删改查与人工保护 / 删除墓碑 / 受保护表指纹与回滚 / 畸形源文件。样本行按数值定位（`ABS(...)<1e-6`）或 `WHERE date=... LIMIT 1` 动态取，⛔ 不硬编码店铺名。
-- `python -m backend.jobs.verify_ops_daily_api`（**62 断言**，TestClient 真发请求）：`/meta` 字典 24 项、`shop_type_by_shop` 覆盖 17 店且与库内 `GROUP BY shop / MIN(shop_type)` 独立重算逐项一致（D9 新增 5 条）、`shop_types` 来自库内 `DISTINCT`、默认页大小 50、未知 `shop_type` 返回 200 + `total=0`（⛔ 不写死 `self/pop` 白名单）、三条件筛选与 DB 直查一致、派生 `SUM/SUM` 独立重算、`monthly` 全库月份口径、字典驱动新增项 0 改码出列、`response_model` 与 OpenAPI、10 张表只读隔离、**D14 的 `day_count` 独立重算 / 全部店铺时 ≠ total / 单店时 == total（3 条）**。⚠️ 必须从**仓库根**以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。
+- `python -m backend.jobs.verify_ops_daily_api`（**62 断言**，TestClient 真发请求）：`/meta` 字典 24 项、`shop_type_by_shop` 覆盖 17 店且与库内 `GROUP BY shop / MIN(shop_type)` 独立重算逐项一致（D9 新增 5 条）、`shop_types` 来自库内 `DISTINCT`、默认页大小 50、未知 `shop_type` 返回 200 + `total=0`（⛔ 不写死 `self/pop` 白名单）、三条件筛选与 DB 直查一致、派生 `SUM/SUM` 独立重算、`monthly` 全库月份口径、字典驱动新增项 0 改码出列、`response_model` 与 OpenAPI、10 张表只读隔离、**D14 的 `day_count` 独立重算 / 全部店铺时 ≠ total / 单店时 == total（3 条）**。⚠️ 必须从**仓库根**以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。⚠️ 该脚本依赖**生产库真实数据**（写死 1564 行 / 17 店 / 2026-10-31），源码快照工作区无 `app.db` 时会失败，不是回归。
+- `python -m backend.jobs.verify_ops_daily_write_api`（**89 断言**，临时库 + TestClient，2026-11-09 新增、11-10 由 77 增至 89，见 ADR-0022）：一次密码 / 令牌 / 过期 / 未配置即禁用、**本地 `.env` 配置文件读取（含改文件即时生效 / 环境变量优先 / 文件缺失 503）**、**令牌有效期 5 小时默认与 `.env` 可配（环境变量优先 / 非法值容错 / 60 秒下限 / `expires_at` 与 `ttl_seconds` 同一次求值）**、原子列白名单与派生列拒绝、`is_manual=1` 与删除墓碑、变更号单调递增与 409 乐观锁、受保护表指纹零变化、`/data` 下发 `id` 与 `revision`、新端点 `response_model` 与 OpenAPI。⚠️ 环境变量在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量），`JD_OPS_PASSWORD_FILE` 也指向临时文件，全程 ⛔ 不碰生产库与真实 `.env`。同样必须从仓库根以 `-m` 形式跑。
 
 ### 后端 · 自愈冒烟（非文件，是条命令）
 - 改完必跑：`python -c "from backend.app.main import app"`（真导入，抓 `NameError` 类导入期错误；`py_compile` 查不出）。
@@ -205,8 +215,8 @@
 - `npm run verify:inventory` → `verify_inventory_display.mjs`：库存/补货展示判定（矩阵表与补货工作台共用实现）。
 - `npm run verify:virtual` → `verify_virtual_list.mjs`：虚拟滚动行高映射。
 - `npm run verify:font` → `verify_font.mjs`：字号缩放令牌化（防回退）。
-- `npm run verify:ops` → `verify_ops_daily.mjs`（**232 断言**）：店铺运营页纯函数层——月度环比与符号、SVG 几何与徽章位置、刻度与线型、字典驱动列、NULL/0 显示、分批导出与 CSV BOM、请求参数拼装、`classifyOpsError()` 401/403 判定与渲染分离、`shopTypeLabel()` 已知类型中文标注 / 未知类型原样回显、`shouldCloseMetricPanel()` 浮层收起判定、`buildShopSelectOptions()` 店铺分组字典驱动 / 映射缺失降级 / 新增类型自动成组、六组业务域分组投影（colspan / 组首尾框线 / 未分类兜底 / 勾选子集）与 CSV 列序联动、**D13 默认整月自然段（`defaultMonthRange`）+ 默认店铺存在性校验降级（`resolveDefaultShop`）+ 上期跟月份走（`previousMonthRange`，含日号钳制 / 闰年 / 跨多月不重叠 / 两端月末语义一致）**、**D14 千位分隔符（屏幕 `formatValue` / CSV `formatCsvValue` 分离、去逗号后语义相等、CSV 大数值无逗号）+ 6 张 KPI 卡统一「区间」标签 + `avgDailySales` / `promoCostRatio` / `dayCountOf`（后端值优先、旧响应按 UTC 自然日降级）/ `kpiValue` / `kpiMetric` / `kpiNote` / `formatKpiTrend`（成本率百分点差）/ `kpiTrendClass`（成本率中性色）**。
-- `npm run verify:ep` → `verify_element_plus.mjs`（**151 断言**）：Element Plus 收敛层静态检查——业务组件不直写 `el-*` 标签 / 不直引或自定义 `--el-*` 变量、收敛层 7 个组件齐备、每个用到的 EP 组件（含 D9 的 `el-option-group`）均已注册且引入样式。
+- `npm run verify:ops` → `verify_ops_daily.mjs`（**270 断言**）：店铺运营页纯函数层——月度环比与符号、SVG 几何与徽章位置、刻度与线型、字典驱动列、NULL/0 显示、分批导出与 CSV BOM、请求参数拼装、`classifyOpsError()` 401/403 判定与渲染分离、`shopTypeLabel()` 已知类型中文标注 / 未知类型原样回显、`shouldCloseMetricPanel()` 浮层收起判定、`buildShopSelectOptions()` 店铺分组字典驱动 / 映射缺失降级 / 新增类型自动成组、六组业务域分组投影（colspan / 组首尾框线 / 未分类兜底 / 勾选子集）与 CSV 列序联动、**D13 默认整月自然段（`defaultMonthRange`）+ 默认店铺存在性校验降级（`resolveDefaultShop`）+ 上期跟月份走（`previousMonthRange`，含日号钳制 / 闰年 / 跨多月不重叠 / 两端月末语义一致）**、**D14 千位分隔符（屏幕 `formatValue` / CSV `formatCsvValue` 分离、去逗号后语义相等、CSV 大数值无逗号）+ 6 张 KPI 卡统一「区间」标签 + `avgDailySales` / `promoCostRatio` / `dayCountOf`（后端值优先、旧响应按 UTC 自然日降级）/ `kpiValue` / `kpiMetric` / `kpiNote` / `formatKpiTrend`（成本率百分点差）/ `kpiTrendClass`（成本率中性色）**、**ADR-0022 写操作判定层（`editableMetrics` 原子列白名单 / `diffMetrics` 差量与显式置空 / `shouldReloadForRevision` 变更号轮询与弹层延迟 / `classifyOpsWriteError` 409 双来源 / `formatOpsTokenTtl` 令牌时长回显，共 38 条）**。
+- `npm run verify:ep` → `verify_element_plus.mjs`（**154 断言**）：Element Plus 收敛层静态检查——业务组件不直写 `el-*` 标签 / 不直引或自定义 `--el-*` 变量、收敛层 7 个组件齐备、每个用到的 EP 组件（含 D9 的 `el-option-group`）均已注册且引入样式。
 
 ### 前端 · 真浏览器视觉回归（⛔ 未并入 `npm run verify`）
 - `verify_visual_font.mjs`：字号缩放全链路 + localStorage 持久化。需 `npm run dev` 在 5173 跑 + `npm install --no-save playwright`（系统 Edge channel），再 `node verify_visual_font.mjs`；截图落 `.scratch/font-scale/`。

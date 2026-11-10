@@ -14,6 +14,14 @@ import {
   buildMonthlyChart,
   buildOpsCsv,
   classifyOpsError,
+  classifyOpsWriteError,
+  diffMetrics,
+  editableMetrics,
+  OPS_POLL_MS,
+  OPS_TOKEN_KEY,
+  OPS_TOKEN_TTL_KEY,
+  formatOpsTokenTtl,
+  shouldReloadForRevision,
   csvCell,
   shopTypeLabel,
   DEFAULT_SHOP,
@@ -509,6 +517,75 @@ eq(csvLines[0].split(","), ["日期", "店铺", "类型", ...csvMetrics.map((m) 
 eq(csvLines[1].split(",").length, csvMetrics.length + 3, "CSV 数据行列数与表头一致");
 eq(csvLines[1].split(",").slice(3).every((c) => c === EMPTY), true,
   "缺值按 -- 输出，分组重排不影响 NULL/0 分离");
+
+// ===== ADR-0022：原子列编辑 + 一次密码 + 多端同步（判定层） =====
+const dictSample = [
+  { metric_key: "sales_amount", kind: "atomic", cn_name: "销售额", unit: "元" },
+  { metric_key: "visitors", kind: "atomic", cn_name: "访客数", unit: "人" },
+  { metric_key: "roi", kind: "derived", cn_name: "ROI", unit: "倍" },
+  { metric_key: "conversion_rate", kind: "derived", cn_name: "转化率", unit: "%" },
+];
+eq(editableMetrics(dictSample).map((m) => m.metric_key), ["sales_amount", "visitors"],
+  "只放行原子指标，派生列全部排除");
+eq(editableMetrics([]), [], "空字典无可编辑列");
+
+// 差量：undefined=没碰、null=显式清空、0=真实值，三者语义必须分开。
+eq(diffMetrics({ sales_amount: 100 }, {}), {}, "没碰过任何控件 ⇒ 不提交");
+eq(diffMetrics({ sales_amount: 100 }, { sales_amount: 100 }), {}, "值没变 ⇒ 不提交");
+eq(diffMetrics({ sales_amount: 100 }, { sales_amount: 123 }), { sales_amount: 123 },
+  "只提交真正改动的一列");
+eq(diffMetrics({ sales_amount: 100 }, { sales_amount: null }), { sales_amount: null },
+  "显式清空提交 null（不是跳过）");
+eq(diffMetrics({ sales_amount: 100 }, { sales_amount: undefined }), {},
+  "undefined 表示未触碰，不是清空");
+eq(diffMetrics({ sales_amount: 100 }, { sales_amount: 0 }), { sales_amount: 0 },
+  "真实 0 是有效改动，不能被当空值吞掉");
+eq(diffMetrics({ sales_amount: 0 }, { sales_amount: 0 }), {}, "原值 0 且未改动 ⇒ 不提交");
+eq(diffMetrics({ a: 1, b: 2 }, { a: 9, b: 2, c: 3 }), { a: 9, c: 3 },
+  "多列差量：新增键也要提交");
+
+// 轮询判定：弹层开着只记标记，⛔ 不重拉冲掉填到一半的表单。
+eq(shouldReloadForRevision(3, 3, false), { reload: false, defer: false }, "变更号未变 ⇒ 不动作");
+eq(shouldReloadForRevision(3, 2, false), { reload: false, defer: false }, "变更号倒退 ⇒ 不动作");
+eq(shouldReloadForRevision(3, 4, false), { reload: true, defer: false }, "他人改动 ⇒ 立刻重拉");
+eq(shouldReloadForRevision(3, 4, true), { reload: false, defer: true }, "弹层打开 ⇒ 延迟刷新");
+eq(shouldReloadForRevision(3, NaN, false), { reload: false, defer: false }, "非法变更号 ⇒ 不动作");
+eq(OPS_POLL_MS, 5000, "轮询间隔 5 秒");
+eq(typeof OPS_TOKEN_KEY === "string" && OPS_TOKEN_KEY.length > 0, true, "令牌键有定义");
+
+// 令牌有效期文案：时长由服务端 .env 配置，前端只负责格式化，⛔ 不硬编码「5 小时」。
+eq(formatOpsTokenTtl(18000), "5 小时", "18000 秒 = 5 小时（当前默认）");
+eq(formatOpsTokenTtl(7200), "2 小时", "7200 秒 = 2 小时（旧默认，可回退）");
+eq(formatOpsTokenTtl(5400), "1 小时 30 分钟", "小时带分钟余数");
+eq(formatOpsTokenTtl(1800), "30 分钟", "整分钟");
+eq(formatOpsTokenTtl(90), "1 分钟 30 秒", "分钟带秒余数");
+eq(formatOpsTokenTtl(60), "1 分钟", "60 秒归一成 1 分钟");
+eq(formatOpsTokenTtl(45), "45 秒", "不足一分钟");
+eq(formatOpsTokenTtl(3600.9), "1 小时", "小数向下取整");
+eq(formatOpsTokenTtl(null), "未知时长", "null 降级不报错");
+eq(formatOpsTokenTtl(undefined), "未知时长", "undefined 降级不报错");
+eq(formatOpsTokenTtl(NaN), "未知时长", "NaN 降级不报错");
+eq(formatOpsTokenTtl(0), "未知时长", "0 降级不报错");
+eq(formatOpsTokenTtl(-1), "未知时长", "负数降级不报错");
+eq(
+  typeof OPS_TOKEN_TTL_KEY === "string" && OPS_TOKEN_TTL_KEY !== OPS_TOKEN_KEY,
+  true,
+  "有效期存储键有定义且不与令牌键冲突",
+);
+
+// 写错误文案：409 有两种来源，靠后端 detail 区分，不能一律说「冲突」。
+eq(classifyOpsWriteError(new Error("401 写权限校验失败")), "写权限已过期，请重新输入密码",
+  "401 提示重新输入密码");
+eq(classifyOpsWriteError(new Error("403 forbidden")), "没有写入权限", "403 文案");
+eq(classifyOpsWriteError(new Error("409 数据已被他人更新（当前变更号 5）")),
+  "数据已被他人更新，请刷新后重试", "409 revision 冲突文案");
+eq(classifyOpsWriteError(new Error("409 UNIQUE constraint failed")),
+  "该日期与店铺的记录已存在，请检查后重试", "409 唯一键冲突文案");
+eq(classifyOpsWriteError(new Error("503 未配置")), "服务端未启用编辑（未配置写密码），或数据暂不可用",
+  "503 文案");
+eq(classifyOpsWriteError(new Error("400 只允许写入原子指标")), "只允许写入原子指标",
+  "400 去掉状态码保留后端详情");
+eq(classifyOpsWriteError(new Error("网络断了")), "网络断了", "非状态码错误原样回显");
 
 console.log(`\n合计：PASS ${pass} / FAIL ${fail}`);
 if (fail) {

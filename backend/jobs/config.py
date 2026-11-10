@@ -12,6 +12,10 @@
   BATCH_RETRY_MAX_ATTEMPTS / BATCH_RETRY_BASE_DELAY  重试次数与退避基数
   JD_ORGANIZE            源表整理器执行模式 off | dry-run（默认）| on
   JD_OPS_DAILY_DIR       店铺日常运营数据（月报 JSON）目录，默认 ResourceData/店铺日常运营数据
+  JD_OPS_WRITE_PASSWORD  运营数据写密码（ADR-0022）；主路径是仓库根 .env，环境变量可覆盖
+  JD_OPS_PASSWORD_FILE   可选：覆盖密码配置文件路径（测试 / 异地自定义），默认仓库根 .env
+  JD_OPS_TOKEN_TTL       写操作令牌有效期秒数，默认 18000（5 小时），下限 60；
+                         主路径是仓库根 .env，环境变量可覆盖，改文件无需重启
 
 示例：
     >>> from backend.jobs import config

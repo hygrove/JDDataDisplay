@@ -118,6 +118,7 @@
 - **响应格式**：沿用 `api.py` 现有端点的 `response_model=` 直接返回 Pydantic 模型，⛔ 不引入 `{code,message,data}` 统一包装（不写 `response_model` 会导致 `/docs` 响应体空白）。
 - **挂载**：`main.py` 增加一行 `app.include_router(ops_daily_router)`，必须写在 SPA 回退路由 `/{full_path:path}` **之前**（与 `api_router` / `inventory_router` / `chat_router` 并列）；改前先 `git status` 确认无其他会话在途改动。
 - **只读**：两个端点均为 GET，不写 `ops_*` 表、不触发 ETL；CRUD 仍只由 `backend/jobs/ops_daily.py` 的 Python / CLI 层提供。
+  - ⚠️ **2026-11-09 已被 ADR-0022 扩展**：新增独立的写库路由 `ops_daily_write_api.py`（认证 / 增 / 改 / 删 / revision）。**本 ADR 的「两个只读端点」结论只对 `/meta`、`/data` 本身成立**——它们至今仍是 GET 且只读；`ops_shop_daily` 从「只读存量」变成「人工可维护」。写路径的边界、密码与同步口径一律以 ADR-0022 为准。本节其余决策（V1.0 不再续跑月报 ETL、派生不落库、字典是列 SSOT）继续有效。
 - **分页 / 导出**：表格复用项目既有 `PagedRows` 服务端分页契约（复用非新增）；导出走独立请求取筛选**全量行**，CSV 带 UTF-8 BOM。虚拟滚动不进 V1.0。
 - **NULL / 0 / `--`**：真实 0 返回 0；NULL、分母为 0、全 NULL 返回 None 由前端渲染 `--`；禁 NaN / 0 伪装缺失。
 - **派生粒度**：KPI 卡是筛选范围整体、矩阵行是单行，同源不同粒度，验收禁止互相比对。

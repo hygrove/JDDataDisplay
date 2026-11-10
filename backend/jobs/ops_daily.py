@@ -7,7 +7,9 @@
   3. 为本表提供增删改查——本表**不是** ``daily_detail`` 那样的只增长表，
      允许更新与删除，且人工修订不会被下次导入覆盖；
   4. 5 个可计算指标（转化率 / 客单价 / PPC / ROI / JD联盟佣金比例）
-     **不落库**，查询时按「先求和再相除」重算。
+     **不落库**，查询时按「先求和再相除」重算；
+  5. 维护 ``ops_change_log`` 变更日志，其 ``MAX(id)`` 即全局变更号，
+     供多端同步轮询与写请求乐观锁使用（ADR-0022）。
 
 与既有表的隔离：本模块只创建 / 写入以 ``ops_`` 开头的表，
 绝不读写 ``daily_detail`` 与 ``inventory_*``；导入事务前后会逐表核对
@@ -160,7 +162,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def schema_sql() -> str:
-    """生成 ``ops_*`` 三张表 + 索引 + 指标字典种子数据的 DDL（幂等）。
+    """生成 ``ops_*`` 五张表 + 索引 + 指标字典种子数据的 DDL（幂等）。
 
     Returns:
         str: 可直接交给 ``conn.executescript`` 的 SQL。
@@ -222,6 +224,18 @@ CREATE TABLE IF NOT EXISTS ops_row_tombstone (
     deleted_at TEXT NOT NULL,
     PRIMARY KEY (date, shop, shop_type)
 );
+
+-- 变更日志（ADR-0022）：只增不减。MAX(id) 就是全局变更号，前端轮询它判断
+-- 「别人改过没有」，写请求带它做乐观锁。日志存在库里而非进程内存，
+-- 因此服务重启 / 多 worker / 托盘不热重载都不会让同步失效。
+CREATE TABLE IF NOT EXISTS ops_change_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    changed_at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    row_key TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ops_change_row_key ON ops_change_log(row_key, id);
 """
 
 
@@ -731,6 +745,71 @@ def restore_row(conn: sqlite3.Connection, date: str, shop: str, shop_type: str) 
             (date, shop, shop_type),
         )
     return cur.rowcount > 0
+
+
+# ---- 变更日志（ADR-0022：多端同步 + 写请求乐观锁） ----
+
+def current_revision(conn: sqlite3.Connection) -> int:
+    """返回当前全局变更号（``ops_change_log.MAX(id)``）。
+
+    为什么不在进程内存里放计数器：托盘服务不热重载、可能多 worker，
+    内存计数会在重启 / 跨进程时归零或漂移，导致「别人改了我却看不到」。
+    存在 SQLite 里则天然跨进程单调。
+
+    老库尚未执行过新的 ``ensure_schema()`` 时该表可能不存在，此时返回 0，
+    表示「还没有任何人工变更」——这是合理的初始状态，不是造数，也不吞异常。
+
+    Args:
+        conn: 已打开的数据库连接。
+
+    Returns:
+        int: 变更号；无表或无记录时为 0。
+
+    Example:
+        >>> current_revision(conn)  # doctest: +SKIP
+        0
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_change_log'"
+    ).fetchone()
+    if not exists:
+        return 0
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM ops_change_log").fetchone()[0])
+
+
+def log_change(
+    conn: sqlite3.Connection, action: str, row_key: str, detail: str = ""
+) -> int:
+    """追加一条变更日志，返回新的全局变更号。
+
+    ⚠️ 本函数自带 ``with conn:``（会提交）。既有的 ``insert_row`` /
+    ``update_row`` / ``delete_row`` 也各自带事务，因此「业务写」与「日志写」
+    是两个事务、非严格原子；写端点用进程内锁串行化，把这个窗口压到最小。
+    详见 ADR-0022「诚实边界」。
+
+    Args:
+        conn: 已打开且已建表的数据库连接。
+        action: 动作标识，取 insert / update / delete。
+        row_key: 行身份，``date|shop|shop_type``。
+        detail: 变更摘要（JSON 字符串）；⛔ 不得写入密码或令牌。
+
+    Returns:
+        int: 插入后的 ``MAX(id)``，即新的变更号。
+    """
+    with conn:
+        conn.execute(
+            "INSERT INTO ops_change_log(changed_at, action, row_key, detail) "
+            "VALUES (?, ?, ?, ?)",
+            (_utcnow(), action, row_key, detail),
+        )
+    return current_revision(conn)
+
+
+def change_log_rows(conn: sqlite3.Connection, limit: int = 100) -> list[sqlite3.Row]:
+    """按变更号倒序读取最近若干条日志，供审计与验证脚本使用。"""
+    return conn.execute(
+        "SELECT * FROM ops_change_log ORDER BY id DESC LIMIT ?", (int(limit),)
+    ).fetchall()
 
 
 def derived_rows(

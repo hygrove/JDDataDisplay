@@ -15,12 +15,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useUiStore } from "../stores/ui";
 import { AppDateRangePicker, AppSelect } from "../components/ui";
-import { fetchOpsDailyData, fetchOpsDailyMeta } from "../api";
+import OpsDailyEditor from "../components/OpsDailyEditor.vue";
+import { fetchOpsDailyData, fetchOpsDailyMeta, fetchOpsDailyRevision } from "../api";
 import {
   EXPORT_BATCH,
   EXPORT_CONCURRENCY,
   FILTER_DEBOUNCE_MS,
   KPI_CARDS,
+  OPS_POLL_MS,
   PAGE_SIZE,
   MONTHLY_CHART,
   buildMonthlyChart,
@@ -35,6 +37,7 @@ import {
   metricTitle,
   orderMetricsForDisplay,
   resolveDefaultShop,
+  shouldReloadForRevision,
   shopTypeLabel,
   dayCountOf,
   formatKpiTrend,
@@ -53,6 +56,7 @@ import {
   type OpsMetricGroupView,
   type OpsMonthlyPoint,
   type OpsQuery,
+  type OpsWriteResult,
   type MonthlyMomBadge,
 } from "../modules/opsDaily";
 
@@ -140,6 +144,21 @@ const exporting = ref(false);
 const exportDoneBatches = ref(0);
 const exportTotalBatches = ref(0);
 const exportNote = ref("");
+
+/** ===== 编辑与多端同步（ADR-0022） =====
+ *  lastRevision 是「前端已知的最新变更号」。自己的写成功后先更新它再重拉，
+ *  否则轮询会把自己的写误判成「他人更新」而重复刷新。
+ *  editorBaseRevision 是**打开弹层那一刻**的快照，提交时回传做乐观锁；
+ *  ⛔ 不用实时 lastRevision，否则弹层开着时别人改一行会让本次提交假冲突。 */
+const editorOpen = ref(false);
+const editorMode = ref<"edit" | "create">("edit");
+const editorRow = shallowRef<OpsDailyRow | null>(null);
+const editorBaseRevision = ref(0);
+const writeEnabled = ref(false);
+const lastRevision = ref(0);
+const pendingRemoteChange = ref(false);
+const syncNote = ref("");
+let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 let controller: AbortController | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -333,6 +352,8 @@ async function loadData(): Promise<void> {
     total.value = cur.total;
     // 月度点只取本期请求的：上期请求带的是上一段区间的 monthly，用它会画错趋势。
     monthly.value = cur.monthly ?? [];
+    // /data 与变更号同连接读取，两者同处一个时刻；老服务没有该字段时保持原值。
+    if (cur.revision !== undefined) lastRevision.value = cur.revision;
     state.value = cur.rows.length ? "ok" : "empty";
   } catch (e) {
     if (signal.aborted || (e instanceof Error && e.name === "AbortError")) return;
@@ -344,12 +365,105 @@ async function loadData(): Promise<void> {
   }
 }
 
-/** 首次进入 / 重试：meta → data 两段式。 */
+/** 首次进入 / 重试：meta → data 两段式；写开关独立探测，失败不影响只读页面。 */
 async function bootstrap(): Promise<void> {
+  void loadWriteState();
   const ok = await loadMeta();
   ui.setNavigating(false);
   if (ok && from.value && to.value) await loadData();
   else if (ok) state.value = "empty";
+}
+
+/**
+ * 探测服务端是否开放写操作。
+ *
+ * @remarks 老服务没有 /revision 端点（404）或未配置密码时，静默降级为
+ * 「只读 + 隐藏编辑入口」，⛔ 不把「不能编辑」当成整页错误。
+ */
+async function loadWriteState(): Promise<void> {
+  try {
+    const r = await fetchOpsDailyRevision();
+    writeEnabled.value = r.write_enabled;
+    if (r.revision > lastRevision.value) lastRevision.value = r.revision;
+  } catch {
+    writeEnabled.value = false;
+  }
+}
+
+function openEditor(row: OpsDailyRow): void {
+  if (!writeEnabled.value) return;
+  editorMode.value = "edit";
+  editorRow.value = row;
+  editorBaseRevision.value = lastRevision.value;
+  editorOpen.value = true;
+}
+
+function openCreate(): void {
+  if (!writeEnabled.value) return;
+  editorMode.value = "create";
+  editorRow.value = null;
+  editorBaseRevision.value = lastRevision.value;
+  editorOpen.value = true;
+}
+
+/** 关闭弹层时，把「弹层期间别人改过」的欠账补上（⛔ 不在填写中途重拉）。 */
+function onEditorVisible(v: boolean): void {
+  editorOpen.value = v;
+  if (!v && pendingRemoteChange.value) {
+    pendingRemoteChange.value = false;
+    syncNote.value = "数据已被他人更新，已自动刷新";
+    void loadData();
+  }
+}
+
+/** 自己的写成功：先吃掉新变更号，再整页重拉（表格 / KPI / 趋势同源）。 */
+async function onWriteSuccess(result: OpsWriteResult, action: string): Promise<void> {
+  lastRevision.value = result.revision;
+  editorBaseRevision.value = result.revision;
+  syncNote.value = action;
+  await loadData();
+}
+
+/**
+ * 409 乐观锁冲突：拉最新变更号并刷新数据，让弹层里的输入不丢失、
+ * 用户可直接再点一次保存（此时 base_revision 已是最新）。
+ */
+function onWriteConflict(): void {
+  void (async () => {
+    try {
+      const r = await fetchOpsDailyRevision();
+      lastRevision.value = r.revision;
+      editorBaseRevision.value = r.revision;
+      await loadData();
+    } catch {
+      /* 静默：弹层里已有错误文案，不叠加整页错误态 */
+    }
+  })();
+}
+
+/**
+ * 轮询别人的改动。
+ *
+ * @remarks 只拉一个整数，网络抖动一律静默重试；加载中不发，避免与
+ * loadData 的 AbortController 竞态。弹层打开时只记标记，由 onEditorVisible 补做。
+ */
+async function pollRevision(): Promise<void> {
+  if (!meta.value || state.value === "loading") return;
+  try {
+    const r = await fetchOpsDailyRevision();
+    // 每次都同步写开关：首屏探测若遇网络抖动而误判「不可编辑」，这里能自愈，
+    // ⛔ 不把一次临时失败固化成整个会话的只读状态。
+    writeEnabled.value = r.write_enabled;
+    const verdict = shouldReloadForRevision(lastRevision.value, r.revision, editorOpen.value);
+    if (verdict.defer) pendingRemoteChange.value = true;
+    if (verdict.reload) {
+      lastRevision.value = r.revision;
+      syncNote.value = "数据已被他人更新，已自动刷新";
+      await loadData();
+    }
+  } catch {
+    /* 静默重试：轮询失败不该把只读页面打成错误态 */
+  }
 }
 
 /**
@@ -514,6 +628,8 @@ onMounted(() => {
   // 浏览器可能恢复上次的滚动位置，挂载时先同步一次状态。
   onMainScroll();
   void bootstrap();
+  // 多端同步：轻量轮询变更号（无状态、抗服务重启，见 ADR-0022）。
+  pollTimer = setInterval(() => void pollRevision(), OPS_POLL_MS);
 });
 
 onBeforeUnmount(() => {
@@ -523,6 +639,10 @@ onBeforeUnmount(() => {
   mainScrollEl = null;
   controller?.abort();
   if (debounceTimer) clearTimeout(debounceTimer);
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
   ui.setNavigating(false);
 });
 </script>
@@ -818,7 +938,20 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="od-export">
+          <span v-if="syncNote" class="od-note" role="status" data-testid="ops-sync-note">{{ syncNote }}</span>
           <span v-if="exportNote" class="od-note" role="status">{{ exportNote }}</span>
+          <!-- 写开关由 /revision 下发；未配置密码时明确说明，避免用户以为按钮坏了 -->
+          <span v-if="writeEnabled" class="od-edit-hint">点击表格行可编辑</span>
+          <span v-else class="od-edit-hint">服务端未启用编辑</span>
+          <button
+            v-if="writeEnabled"
+            class="od-btn-ghost"
+            type="button"
+            data-testid="ops-add-row"
+            @click="openCreate"
+          >
+            新增行
+          </button>
           <button
             class="od-btn-primary"
             type="button"
@@ -884,8 +1017,10 @@ onBeforeUnmount(() => {
                 <tr
                   v-for="(row, i) in rows"
                   :key="`${row.date}|${row.shop}|${row.shop_type}`"
-                  v-memo="[row, groupedCells, i === rows.length - 1]"
-                  :class="{ 'od-last-row': i === rows.length - 1 }"
+                  v-memo="[row, groupedCells, i === rows.length - 1, writeEnabled]"
+                  :class="{ 'od-last-row': i === rows.length - 1, 'is-editable': writeEnabled }"
+                  :title="writeEnabled ? '点击编辑这一行' : undefined"
+                  @click="openEditor(row)"
                 >
                   <td class="od-sticky od-col-date od-dim-l">{{ row.date }}</td>
                   <td class="od-sticky od-sticky-2 od-col-shop" :title="row.shop">{{ row.shop }}</td>
@@ -936,6 +1071,21 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </template>
+
+    <!-- 编辑弹层挂在 v-else 之外：错误态也能挂载（editorOpen=false 时不显示）。
+         父组件只负责「写成功后更新变更号 + 重拉」，表单与令牌由组件自己持有。 -->
+    <OpsDailyEditor
+      :model-value="editorOpen"
+      :mode="editorMode"
+      :row="editorRow"
+      :metrics="meta?.metrics ?? []"
+      :shops="meta?.shops ?? []"
+      :shop-types="meta?.shop_types ?? []"
+      :base-revision="editorBaseRevision"
+      @update:model-value="onEditorVisible"
+      @success="onWriteSuccess"
+      @conflict="onWriteConflict"
+    />
   </div>
 </template>
 
@@ -1327,8 +1477,9 @@ onBeforeUnmount(() => {
   padding: 0 3px;
   line-height: 1.4;
 }
-.od-export { display: flex; align-items: center; gap: 10px; }
+.od-export { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 .od-note { font-size: calc(12px * var(--font-scale)); color: var(--color-text-5); }
+.od-edit-hint { font-size: calc(11.5px * var(--font-scale)); color: var(--color-text-5); white-space: nowrap; }
 
 .od-btn-ghost,
 .od-btn-primary {
@@ -1446,6 +1597,7 @@ onBeforeUnmount(() => {
 /* 交叉格须压过组名行（z-index:4），否则横滚到边界会露缝；
    选择器带上 .od-row-groups 才能赢过那条更高特异性的规则。 */
 .od-table thead .od-row-groups th.od-sticky { z-index: 5; }
+.od-table tbody tr.is-editable { cursor: pointer; }
 .od-table tbody tr:hover td { background: var(--color-surface-2); }
 .od-table tbody tr:hover .od-sticky { background: var(--color-surface-2); }
 .od-table .is-missing { color: var(--color-text-6); }

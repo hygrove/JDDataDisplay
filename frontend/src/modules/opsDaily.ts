@@ -32,12 +32,14 @@ export interface OpsDailyMeta {
   total_rows: number;
 }
 
-/** 一行店铺日粒度数据；values 的键 = metric_key。 */
+/** 一行店铺日粒度数据；values 的键 = metric_key。
+ *  `id` 是后端新增字段：老服务没有 ⇒ 可选，前端据此降级隐藏编辑入口（ADR-0022）。 */
 export interface OpsDailyRow {
   date: string;
   shop: string;
   shop_type: string;
   values: Record<string, number | null>;
+  id?: number;
 }
 
 /**
@@ -66,6 +68,8 @@ export interface OpsDailyData {
   /** 月度趋势点：方案 C 图表唯一数据源，不受分页影响。 */
   monthly: OpsMonthlyPoint[];
   data_through: string | null;
+  /** 当前全局变更号；老服务没有 ⇒ 可选，写操作降级为不可用（ADR-0022）。 */
+  revision?: number;
 }
 
 /** /data 的查询参数。 */
@@ -1387,4 +1391,148 @@ export function buildShopSelectOptions(
     });
   }
   return out;
+}
+
+// ============================================================
+// ADR-0022：原子列可编辑 + 一次密码 + 多端同步（判定层）
+// ============================================================
+
+/** 一次密码换取的短期签名令牌（后端 AuthOut 镜像）。 */
+export interface OpsAuthResult {
+  token: string;
+  expires_at: number;
+  ttl_seconds: number;
+}
+
+/** 全局变更号；write_enabled=false 时前端隐藏所有编辑入口。 */
+export interface OpsRevision {
+  revision: number;
+  write_enabled: boolean;
+}
+
+/** 写操作统一响应（后端 WriteOut 镜像）。 */
+export interface OpsWriteResult {
+  ok: boolean;
+  revision: number;
+  row_id: number | null;
+  message: string;
+}
+
+/** 写请求体：只带**变化过**的原子指标 + 打开弹层时的变更号。 */
+export interface OpsWritePayload {
+  date?: string;
+  shop?: string;
+  shop_type?: string;
+  metrics: Record<string, number | null>;
+  base_revision: number;
+}
+
+/** 变更号轮询间隔：运营编辑频率极低，5 秒足够，且无状态、抗服务重启。 */
+export const OPS_POLL_MS = 5000;
+/** 令牌存 sessionStorage：关标签页即失效，符合「验证一次密码」。 */
+export const OPS_TOKEN_KEY = "jd.ops-write-token.v1";
+/** 同批存下服务端签发的有效期，供界面回显；与令牌同生命周期、一起清除。 */
+export const OPS_TOKEN_TTL_KEY = "jd.ops-write-ttl.v1";
+
+/**
+ * 把服务端下发的令牌有效期（秒）格式化成中文可读时长。
+ *
+ * @remarks 时长由服务端 `.env` 配置（默认 5 小时），⛔ 前端**不硬编码**
+ * 「5 小时」——配置一改文案就会说谎。非数字 / 非正数一律降级为「未知时长」，
+ * 宁可少说也不让渲染层抛错。
+ */
+export function formatOpsTokenTtl(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return "未知时长";
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+  if (m > 0) return s > 0 ? `${m} 分钟 ${s} 秒` : `${m} 分钟`;
+  return `${s} 秒`;
+}
+
+/**
+ * 只取可编辑的原子指标。
+ *
+ * @remarks 派生指标是 `SUM(分子)/SUM(分母)` 查询时现算、不落库，
+ * 改了既无意义又会被下次查询覆盖；列的唯一来源仍是字典，⛔ 不硬编码 19。
+ */
+export function editableMetrics(metrics: OpsMetric[]): OpsMetric[] {
+  return metrics.filter((m) => m.kind === "atomic");
+}
+
+/**
+ * 求「用户实际改动了哪些原子列」，未触碰 / 值未变的列不提交。
+ *
+ * 为什么只提交差量：①避免把 19 列全标成人工修订；②变更日志的 detail
+ * 只记真实改动，审计才有意义；③减少写请求体。`null` 是有效值（置空），
+ * `undefined` 才表示「这个控件没被动过」——两者语义必须分开。
+ *
+ * @param initial - 打开弹层时该行的值（缺失按 null）。
+ * @param draft - 表单当前值。
+ * @returns 需要提交的键值；无改动时返回空对象。
+ */
+export function diffMetrics(
+  initial: Record<string, number | null>,
+  draft: Record<string, number | null | undefined>,
+): Record<string, number | null> {
+  const out: Record<string, number | null> = {};
+  for (const [key, next] of Object.entries(draft)) {
+    if (next === undefined) continue;
+    const before = initial[key] ?? null;
+    if (Object.is(before, next)) continue;
+    out[key] = next;
+  }
+  return out;
+}
+
+/** 轮询到新变更号后的处理判定。 */
+export interface RevisionVerdict {
+  /** 立刻重拉数据。 */
+  reload: boolean;
+  /** 弹层开着 ⇒ 只记标记，关闭后再重拉（⛔ 不冲掉填到一半的表单）。 */
+  defer: boolean;
+}
+
+/**
+ * 判定「别人改了我该不该重拉」。
+ *
+ * @param known - 前端已知的变更号。
+ * @param incoming - 服务端返回的变更号。
+ * @param editorOpen - 编辑弹层是否打开。
+ */
+export function shouldReloadForRevision(
+  known: number,
+  incoming: number,
+  editorOpen: boolean,
+): RevisionVerdict {
+  if (!Number.isFinite(incoming) || incoming <= known) {
+    return { reload: false, defer: false };
+  }
+  return editorOpen
+    ? { reload: false, defer: true }
+    : { reload: true, defer: false };
+}
+
+/**
+ * 写错误 → 用户看得懂的文案。
+ *
+ * @remarks api.ts 抛出的 Error.message 形如 `409 <后端 detail>`，
+ * 这里按状态码分流；409 有两种来源（revision 冲突 / 唯一键冲突），靠文案区分。
+ * 判定放纯函数层便于 node 断言，视图只显示字符串。
+ */
+export function classifyOpsWriteError(e: unknown): string {
+  const text = e instanceof Error ? e.message : String(e ?? "");
+  const code = Number.parseInt(text.trim(), 10);
+  if (code === 401) return "写权限已过期，请重新输入密码";
+  if (code === 403) return "没有写入权限";
+  if (code === 409) {
+    return text.includes("已被他人更新")
+      ? "数据已被他人更新，请刷新后重试"
+      : "该日期与店铺的记录已存在，请检查后重试";
+  }
+  if (code === 503) return "服务端未启用编辑（未配置写密码），或数据暂不可用";
+  if (code === 400) return text.replace(/^\d+\s*/, "") || "提交的数据不合法";
+  return text || "提交失败，请稍后重试";
 }
