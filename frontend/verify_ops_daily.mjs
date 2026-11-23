@@ -51,6 +51,8 @@ import {
   monthMom,
   orderMetricsForDisplay,
   previousMonthRange,
+  quickRangeItems,
+  matchQuickRange,
   buildShopSelectOptions,
   queryString,
   resolveDefaultShop,
@@ -184,6 +186,60 @@ eq(resolveDefaultShop(["钻芯旗舰店", "京喜自营"]), "钻芯旗舰店", "
 eq(resolveDefaultShop(["京喜自营"]), "", "默认店铺不在库里时降级为全部店铺");
 eq(resolveDefaultShop([]), "", "库里没有店铺时降级为全部店铺");
 eq(resolveDefaultShop(undefined), "", "meta 未就绪时降级为全部店铺");
+
+// ---- 快捷区间（2026-11-23 方案 A）：锚定 data_through、含头含尾、选中态靠推导 ----
+const QR = quickRangeItems("2026-11-22");
+// 文案与顺序：CDP 验收脚本按文案定位胶囊，改文案要同步改脚本（刻意留一道人工闸门）。
+eq(QR.map((i) => i.label), ["最新一天", "近7天", "近30天"], "胶囊文案与顺序");
+eq(QR.map((i) => i.key), ["latest", "d7", "d30"], "key 是稳定标识（供 data-testid 与匹配）");
+eq(
+  QR[0],
+  { key: "latest", label: "最新一天", from: "2026-11-22", to: "2026-11-22" },
+  "最新一天 = 数据截至日当天（1 天，⛔ 不是日历昨天）",
+);
+eq(
+  QR[1],
+  { key: "d7", label: "近7天", from: "2026-11-16", to: "2026-11-22" },
+  "近7天含头含尾 7 天（-6 天，不是 -7 天）",
+);
+eq(
+  QR[2],
+  { key: "d30", label: "近30天", from: "2026-10-24", to: "2026-11-22" },
+  "近30天含头含尾 30 天",
+);
+// ⚠️ 终点恒等于 data_through：锚「日历今天」会在当天数据未产出时挂一段空日期，
+//    看起来像数据丢了；锚日历昨天同理（批处理晚跑一天时昨天本来就没数据）。
+eq(QR.every((i) => i.to === "2026-11-22"), true, "所有快捷项的终点都是数据截至日");
+/** 含头含尾的实际自然日数（UTC 口径，与 shiftDays 同一套算法）。 */
+function spanDays(a, b) {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000) + 1;
+}
+eq(QR.map((i) => spanDays(i.from, i.to)), [1, 7, 30], "区间实际天数 == 定义天数（防 off-by-one）");
+// 跨月 / 跨年 / 闰月：shiftDays 走 UTC，本地时区与夏令时不参与
+eq(
+  quickRangeItems("2026-11-01")[1],
+  { key: "d7", label: "近7天", from: "2026-10-26", to: "2026-11-01" },
+  "月初的近7天跨回上月",
+);
+eq(quickRangeItems("2026-01-05")[2].from, "2025-12-07", "近30天跨年回上一年 12 月");
+eq(quickRangeItems("2028-03-01")[1].from, "2028-02-24", "闰年 3/1 的近7天落 2/24（2 月有 29 天）");
+eq(quickRangeItems("2026-03-01")[1].from, "2026-02-23", "平年 3/1 的近7天落 2/23");
+// meta 未就绪 ⇒ 空数组：视图整组不渲染，⛔ 不渲染「点了没反应」的按钮
+eq(quickRangeItems(""), [], "data_through 为空串 → 无候选项");
+eq(quickRangeItems(undefined), [], "meta 未就绪 → 无候选项");
+eq(quickRangeItems(null), [], "null → 无候选项");
+
+// ---- 选中态是推导的：起止精确相等才高亮，手改一天就取消 ----
+eq(matchQuickRange(QR, "2026-11-22", "2026-11-22"), "latest", "区间等于最新一天 → 高亮 latest");
+eq(matchQuickRange(QR, "2026-11-16", "2026-11-22"), "d7", "区间等于近7天 → 高亮 d7");
+eq(matchQuickRange(QR, "2026-10-24", "2026-11-22"), "d30", "区间等于近30天 → 高亮 d30");
+eq(matchQuickRange(QR, "2026-11-15", "2026-11-22"), null, "多一天就不算近7天（高亮不说谎）");
+eq(matchQuickRange(QR, "2026-11-16", "2026-11-21"), null, "终点不是数据截至日 → 无高亮");
+eq(matchQuickRange(QR, "", ""), null, "区间未就绪 → 无高亮");
+eq(matchQuickRange([], "2026-11-16", "2026-11-22"), null, "候选项为空 → 无高亮");
+// 与既有「上期跟月份走」共存：近30天跨两个自然月时，上期仍不得与本期重叠（否则环比失真）
+eq(previousMonthRange(QR[2].from, QR[2].to), { from: "2026-08-24", to: "2026-09-22" }, "近30天的上期整体前移 2 个月");
+eq(previousMonthRange(QR[2].from, QR[2].to).to < QR[2].from, true, "近30天的上期结束早于本期开始（不重叠）");
 
 // ---- D3 绿涨红跌：up 对应 --color-up，down 对应 --color-down ----
 eq(trendClass(120, 100), "up", "上涨 → up（绿）");

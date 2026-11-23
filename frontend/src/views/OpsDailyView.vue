@@ -16,6 +16,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useUiStore } from "../stores/ui";
 import { AppDateRangePicker, AppSelect } from "../components/ui";
 import OpsDailyEditor from "../components/OpsDailyEditor.vue";
+import OpsQuickRanges from "../components/OpsQuickRanges.vue";
 import { fetchOpsDailyData, fetchOpsDailyMeta, fetchOpsDailyRevision } from "../api";
 import {
   EXPORT_BATCH,
@@ -48,6 +49,8 @@ import {
   kpiTrendClass,
   kpiValue,
   previousMonthRange,
+  quickRangeItems,
+  matchQuickRange,
   shouldCloseMetricPanel,
   spanMom,
   type OpsDailyMeta,
@@ -56,6 +59,7 @@ import {
   type OpsMetricGroupView,
   type OpsMonthlyPoint,
   type OpsQuery,
+  type OpsQuickRangeItem,
   type OpsWriteResult,
   type MonthlyMomBadge,
 } from "../modules/opsDaily";
@@ -122,6 +126,32 @@ const dateRange = computed<[string, string] | null>({
   },
 });
 const panelOpen = ref(false);
+/**
+ * 快捷区间候选项与命中项（2026-11-23 方案 A：分段控件）。
+ *
+ * @remarks
+ * 选中态**不另存状态**：由当前 `from` / `to` 与候选区间精确相等推导出来，
+ * 手改过任一日期即全部取消高亮 ⇒ 页面区间仍是唯一事实来源（ai-rules §2），
+ * 不会出现「胶囊显示近7天、实际查的是 8 天」这种会说谎的高亮。
+ * `data_through` 未就绪（老服务 / meta 还在路上）时候选项为空数组 ⇒ 整组不渲染。
+ */
+const quickItems = computed(() => quickRangeItems(meta.value?.data_through));
+const quickActive = computed(() =>
+  matchQuickRange(quickItems.value, from.value, to.value),
+);
+
+/**
+ * 点胶囊：走 `dateRange` 这**唯一**的区间写入口（顺带置 `rangeSet`），再按既有防抖重查。
+ *
+ * @remarks
+ * ⛔ 不直接给 `from` / `to` 赋值：那样会绕过 `rangeSet` 语义，`/meta` 重试时
+ * 用户手选的区间会被默认整月拽回去（D13）。
+ * ⛔ 也不指望控件的 change 事件：程序赋值不触发 EP 的 change，重查必须在这里显式发起。
+ */
+function onQuickSelect(item: OpsQuickRangeItem): void {
+  dateRange.value = [item.from, item.to];
+  onFilterChange();
+}
 /**
  * 「指标勾选」浮层的根元素：按钮与浮层**同属一个根**。
  * ⚠️ 不能只把浮层当根——点按钮时会被判定成「外部点击」，刚展开就立刻收起。
@@ -677,13 +707,21 @@ onBeforeUnmount(() => {
       <section class="od-filters" :class="{ 'is-stuck': filtersStuck }" aria-label="筛选条件">
         <label class="od-field">
           <span>日期区间</span>
-          <!-- D7：一个控件框选起止，值桥接见 dateRange computed。
-               起 ≤ 止由 EP 保证；上限用收敛层的 disabledDate 挡住 data_through 之后。 -->
-          <AppDateRangePicker
-            v-model="dateRange"
-            :max="meta?.data_through || undefined"
-            @change="onFilterChange"
-          />
+          <div class="od-date-row">
+            <!-- D7：一个控件框选起止，值桥接见 dateRange computed。
+                 起 ≤ 止由 EP 保证；上限用收敛层的 disabledDate 挡住 data_through 之后。 -->
+            <AppDateRangePicker
+              v-model="dateRange"
+              :max="meta?.data_through || undefined"
+              @change="onFilterChange"
+            />
+            <!-- 快捷区间：只负责一次把起止填好，选中态由区间本身推导（见 quickActive）。 -->
+            <OpsQuickRanges
+              :items="quickItems"
+              :active="quickActive"
+              @select="onQuickSelect"
+            />
+          </div>
         </label>
         <label class="od-field">
           <span>店铺</span>
@@ -1211,6 +1249,15 @@ onBeforeUnmount(() => {
   font-size: calc(12px * var(--font-scale));
   color: var(--color-text-5);
   min-width: 0;
+}
+/* 日期选择器与快捷区间胶囊同行（2026-11-23 方案 A）。
+   ⛔ align-items: flex-end：EP 区间框与自研胶囊轨道高度不同，底对齐会看出错位；
+   center 让两者视觉居中，窄屏靠 flex-wrap 让胶囊组整组换行，不被挤成半截。 */
+.od-date-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 .od-field input,
 .od-field select {

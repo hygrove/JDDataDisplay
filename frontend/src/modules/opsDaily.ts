@@ -411,6 +411,115 @@ export function previousMonthRange(from: string, to: string): { from: string; to
   };
 }
 
+/** 快捷区间胶囊的一项：稳定标识 + 文案 + 由数据截至日推出的区间。 */
+export interface OpsQuickRangeItem {
+  /** 稳定标识，用于选中态匹配与 `data-testid`。 */
+  key: string;
+  /** 胶囊文案。 */
+  label: string;
+  /** 区间起点 "YYYY-MM-DD"。 */
+  from: string;
+  /** 区间终点 "YYYY-MM-DD"，恒等于 `data_through`。 */
+  to: string;
+}
+
+/**
+ * 快捷区间定义（2026-11-23 与用户拍板）。
+ *
+ * @remarks
+ * `days` = **含头含尾**的自然日数，终点恒为 `data_through`：
+ * 1 天就是「最新一天」，7 天是 `data_through-6 ~ data_through`。
+ *
+ * 为什么锚 `data_through` 而不是日历今天：当天数据尚未产出时，锚今天的区间右端会挂一段
+ * 空日期，看起来像「数据丢了」；`data_through` 是库内 `max(date)`，锚它保证一定有数据。
+ * 同理「昨天」也不按日历算——批处理晚跑一天时日历昨天本来就没数据。
+ *
+ * ⛔ 这里不要再加「本周 / 本月」：按周、按月是**聚合粒度**（阶段二），
+ * 需要后端按桶聚合，与「快捷区间」是两回事，混在一起会让胶囊的含义随粒度漂移。
+ */
+export const QUICK_RANGES: readonly { key: string; label: string; days: number }[] = [
+  { key: "latest", label: "最新一天", days: 1 },
+  { key: "d7", label: "近7天", days: 7 },
+  { key: "d30", label: "近30天", days: 30 },
+];
+
+/**
+ * 日期串按 UTC 平移若干个自然日。
+ *
+ * @remarks
+ * 与 `lastDayOfMonth` 同一套口径（UTC，⛔ 本地时区与夏令时不参与）：
+ * 用 `new Date("2026-11-22")` 会按本地零时解析，跨时区机器上平移结果会差一天。
+ *
+ * @param date - 原日期 "YYYY-MM-DD"。
+ * @param days - 平移天数，负数表示往前。
+ * @returns 平移后的日期 "YYYY-MM-DD"。
+ */
+function shiftDays(date: string, days: number): string {
+  const dt = new Date(`${date}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * 由数据截至日算出快捷区间候选项。
+ *
+ * @remarks
+ * `data_through` 缺失（老服务、meta 未就绪）时返回**空数组** ⇒ 视图不渲染胶囊组，
+ * 而不是渲染三个点了没反应的按钮：没有截至日就推不出区间，硬算等于造数。
+ *
+ * @param through - `/meta.data_through`（库内 `max(date)`）；空串 / undefined 都算未就绪。
+ * @param defs - 区间定义，默认 `QUICK_RANGES`（单测可注入自定义天数）。
+ * @returns 候选项数组；未就绪时为空数组。
+ * @example
+ * ```ts
+ * quickRangeItems("2026-11-22");
+ * // [{ key: "latest", label: "最新一天", from: "2026-11-22", to: "2026-11-22" },
+ * //  { key: "d7",     label: "近7天",     from: "2026-11-16", to: "2026-11-22" },
+ * //  { key: "d30",    label: "近30天",    from: "2026-10-24", to: "2026-11-22" }]
+ * quickRangeItems(""); // []
+ * ```
+ */
+export function quickRangeItems(
+  through?: string | null,
+  defs: readonly { key: string; label: string; days: number }[] = QUICK_RANGES,
+): OpsQuickRangeItem[] {
+  if (!through) return [];
+  return defs.map((d) => ({
+    key: d.key,
+    label: d.label,
+    from: shiftDays(through, -(d.days - 1)),
+    to: through,
+  }));
+}
+
+/**
+ * 当前区间命中哪个快捷项——选中态是**推导**出来的，不是记住「最后一次点了哪个胶囊」。
+ *
+ * @remarks
+ * 起止与某个候选区间**精确相等**才算命中；用户手改过任一日期（哪怕只差一天）即返回
+ * `null`，胶囊全部取消高亮。这样高亮永远不撒谎：不会出现「显示近7天、实际查的是 8 天」。
+ * 也因此不需要额外的 `selectedQuickKey` 状态，页面区间仍是唯一事实来源。
+ *
+ * @param items - `quickRangeItems()` 的候选项。
+ * @param from - 当前区间起点。
+ * @param to - 当前区间终点。
+ * @returns 命中的 key；未命中（含自定义区间 / 候选项为空）返回 null。
+ * @example
+ * ```ts
+ * const items = quickRangeItems("2026-11-22");
+ * matchQuickRange(items, "2026-11-16", "2026-11-22"); // "d7"
+ * matchQuickRange(items, "2026-11-15", "2026-11-22"); // null（多一天就不算）
+ * ```
+ */
+export function matchQuickRange(
+  items: readonly OpsQuickRangeItem[],
+  from: string,
+  to: string,
+): string | null {
+  if (!from || !to) return null;
+  return items.find((i) => i.from === from && i.to === to)?.key ?? null;
+}
+
 /**
  * 默认店铺（D13）：首屏预选的店铺名。
  *
