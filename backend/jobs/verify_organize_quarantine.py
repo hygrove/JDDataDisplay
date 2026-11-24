@@ -21,7 +21,7 @@
     2. full 夹具跑 `run_once()` **成功入库**（这是隔离搬移的收口验证：以前会 ColumnNotFoundError）
     3. 哨兵 ERROR：持有独有 key 的形态异常文件 → 必须告警（点名文件 + 独有 key 数量 + 样例）
     4. 哨兵静默：独有 key 都能在保留集里找到的形态异常文件 → **不得**报警
-    5. 隔离区不参与归档区 60 天清理 + 报告含「隔离」「哨兵告警」两段
+    5. 隔离区不参与归档区 7 天清理 + 报告含「隔离」「哨兵告警」两段
     另覆盖：幂等、dry-run 零副作用、单文件失败不中断、真实目录 dry-run 指纹零改动。
 
 风格：沿用 `verify_organize_execute.py`——独立脚本 + 复用 `verify_organize.Checker` + sys.exit(1)。
@@ -323,7 +323,7 @@ def evidence_sentinel_silent(base: Path, tmp: Path, ck: vo.Checker) -> None:
 
 
 # ==========================================================================
-# 证据 5：隔离区不参与归档区 60 天清理 + 报告数据段
+# 证据 5：隔离区不参与归档区 7 天清理 + 报告数据段
 # ==========================================================================
 
 def evidence_no_cleanup_and_report(base: Path, tmp: Path, ck: vo.Checker) -> None:
@@ -340,7 +340,7 @@ def evidence_no_cleanup_and_report(base: Path, tmp: Path, ck: vo.Checker) -> Non
     batches = organize.iter_archive_batches(src)
     names = [p.name for p in batches]
 
-    print("--- 证据 5：隔离区不参与 60 天清理 + 报告数据 ---")
+    print("--- 证据 5：隔离区不参与 7 天清理 + 报告数据 ---")
     print(f"iter_archive_batches 只枚举到：{names}；隔离区目录名={organize.QUARANTINE_DIR_NAME}")
     ck.check(names == [BATCH], "清理候选只含 _archive/ 下的批次目录", str(names))
     ck.check(organize.QUARANTINE_DIR_NAME not in names

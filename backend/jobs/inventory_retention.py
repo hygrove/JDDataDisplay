@@ -30,8 +30,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import config
@@ -50,6 +51,12 @@ GATE_ROW_RATIO = 0.6
 
 # 报告落盘目录名（与 organize 同类的位置：`{source_root 的同级}/logs/inventory-retention/`）
 REPORT_DIR_NAME = "inventory-retention"
+
+# 报告的保留天数：超期的 report-*.md/.json 会被成对删除。
+# ⛔ 与库存快照保留口径无关——这里管的是「报告文件」的寿命，不是快照的。
+REPORT_RETENTION_DAYS = 7
+
+_REPORT_NAME_RE = re.compile(r"^report-(\d{4}-\d{2}-\d{2})\.(md|json)$")
 
 
 def resolve_mode(explicit: str | None = None) -> str:
@@ -909,6 +916,19 @@ def render_report(rep: dict[str, object]) -> str:
         lines.append(f"- 三集合核对：{'✅ 一致' if ver.get('ok') else '❌ 不一致'}")
         for p in ver.get("problems", []):
             lines.append(f"  - {p}")
+
+    cleanup = rep.get("report_cleanup") or {}
+    if cleanup:
+        lines.append("## 7. 报告日志清理（7 天保留期）")
+        lines.append("")
+        lines.append(f"- 保留期：{cleanup.get('retention_days', REPORT_RETENTION_DAYS)} 天"
+                     "（md + json 成对硬删，⛔ 不进回收站）")
+        lines.append(f"- 超期候选 **{len(cleanup.get('candidates', []))}** 份；"
+                     f"已删除 **{len(cleanup.get('deleted', []))}** 份")
+        if cleanup.get("skipped"):
+            lines.append(f"- 日期解析不出、跳过：{', '.join(cleanup['skipped'])}")
+        if cleanup.get("failed"):
+            lines.append(f"- ⚠️ 删除失败：{cleanup['failed']}")
     return "\n".join(lines) + "\n"
 
 
@@ -932,6 +952,60 @@ def write_report(rep: dict[str, object], report_dir: Path | None = None) -> tupl
     json_path.write_text(
         json.dumps(rep, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     return md_path, json_path
+
+
+def cleanup_old_reports(report_dir: Path, *, now: date | None = None,
+                        retention_days: int = REPORT_RETENTION_DAYS) -> dict[str, object]:
+    """清理超期报告：report-YYYY-MM-DD.md + .json 成对硬删（⛔ 不进回收站）。
+
+    报告是可再生日志，与归档副本（回收站软删）语义不同。
+    日期解析不出的文件跳过；边界 `age >= retention_days`（7 天到即清）。
+
+    Args:
+        report_dir: 报告目录。
+        now: 参考日期；None = 今天。
+        retention_days: 保留天数，默认 7。
+
+    Returns:
+        dict: retention_days / candidates / deleted / skipped / failed / ok。
+    """
+    today = now or date.today()
+    candidates: list[Path] = []
+    skipped: list[str] = []
+    if report_dir.is_dir():
+        for path in sorted(report_dir.iterdir()):
+            if not path.is_file() or not path.name.startswith("report-"):
+                continue
+            if path.suffix not in (".md", ".json"):
+                continue
+            match = _REPORT_NAME_RE.match(path.name)
+            if not match:
+                skipped.append(path.name)
+                continue
+            try:
+                day = date.fromisoformat(match.group(1))
+            except ValueError:
+                skipped.append(path.name)
+                continue
+            if (today - day).days >= retention_days:
+                candidates.append(path)
+
+    deleted: list[str] = []
+    failed: list[str] = []
+    for path in candidates:
+        try:
+            path.unlink()
+            deleted.append(path.name)
+        except OSError as exc:
+            failed.append(f"{path.name}: {exc}")
+    return {
+        "retention_days": retention_days,
+        "candidates": [p.name for p in candidates],
+        "deleted": deleted,
+        "skipped": skipped,
+        "failed": failed,
+        "ok": not failed,
+    }
 
 
 # ============================== 主流程 ==============================
@@ -1010,7 +1084,8 @@ def run(root: Path | None = None, mode: str | None = None,
     rep["stats"] = stats
     if not dry_run:
         rep["verify"] = verify(decision, root, manifest=stats.get("manifest") or [])
-    write_report(rep, report_dir)
+    md_path, _ = write_report(rep, report_dir)
+    rep["report_cleanup"] = cleanup_old_reports(md_path.parent)
     return rep
 
 

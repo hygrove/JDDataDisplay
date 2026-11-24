@@ -17,6 +17,7 @@
   7. **自愈性**：在 ④-1 / ④-2 之后中断，重跑后状态收敛
   8. dry-run 零副作用
   9. VACUUM 回收磁盘（删行后空页不返还，VACUUM 才压得回去）
+  10. 报告日志保留 7 天（边界 / 成对删 / 解析不出跳过 / 幂等 / run 层接入）
 
 跑法：脚本在临时目录里造 fixture（真造 xlsx），全程不碰生产数据。
 """
@@ -25,6 +26,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -440,6 +442,78 @@ def scenario_vacuum(tmp: Path) -> None:
     check(rep["verify"]["ok"], "VACUUM 后核对仍通过")
 
 
+def scenario_report_cleanup(tmp: Path) -> None:
+    """场景 10：报告日志保留 7 天。"""
+    print("\n[10] 报告日志保留 7 天")
+    from datetime import datetime as _dt
+
+    rdir = tmp / "s10rep"
+    rdir.mkdir()
+    today = _dt.now().date()
+
+    def _pair(d: date) -> tuple[Path, Path]:
+        stem = f"report-{d.isoformat()}"
+        md, js = rdir / f"{stem}.md", rdir / f"{stem}.json"
+        md.write_text("md", encoding="utf-8")
+        js.write_text("{}", encoding="utf-8")
+        return md, js
+
+    # 边界：6 天保留 / 7、8 天清；再加一份只有 md 的孤立文件 + 解析不出的畸形名
+    keep_md, keep_js = _pair(today - timedelta(days=6))
+    old7_md, old7_js = _pair(today - timedelta(days=7))
+    old8_md, old8_js = _pair(today - timedelta(days=8))
+    orphan = rdir / f"report-{(today - timedelta(days=9)).isoformat()}.md"
+    orphan.write_text("orphan", encoding="utf-8")
+    odd = rdir / "report-not-a-date.md"
+    odd.write_text("odd", encoding="utf-8")
+    unrelated = rdir / "notes.txt"
+    unrelated.write_text("unrelated", encoding="utf-8")
+
+    result = ret.cleanup_old_reports(rdir, now=today)
+    check(result["ok"], "清理无失败")
+    check(result["retention_days"] == 7, "保留期常量为 7 天")
+    check(keep_md.is_file() and keep_js.is_file(), "6 天报告保留（md + json 都在）")
+    check(not old7_md.exists() and not old7_js.exists(), "7 天报告 md + json 成对删除")
+    check(not old8_md.exists() and not old8_js.exists(), "8 天报告 md + json 成对删除")
+    check(not orphan.exists(), "9 天的孤立 md 也被删（按文件维度独立清理）")
+    check(odd.is_file() and "report-not-a-date.md" in result["skipped"],
+          "日期解析不出的报告跳过、不删")
+    check(unrelated.is_file(), "非报告文件（notes.txt）不被碰")
+    check(len(result["deleted"]) == 5, f"共删 5 份（实得 {len(result['deleted'])}）")
+
+    # 幂等：再跑一次零删除
+    again = ret.cleanup_old_reports(rdir, now=today)
+    check(again["deleted"] == [] and again["candidates"] == [], "再跑一次零删除（幂等）")
+    check(keep_md.is_file() and keep_js.is_file(), "幂等后保留的报告仍在")
+
+    # run 层接入：dry-run 也清旧报告（报告过期与快照淘汰是两件事）
+    src = tmp / "s10src"
+    src.mkdir()
+    _make_xlsx(src / f"{(today - timedelta(days=1)).isoformat()}家配自营库存明细.xlsx",
+               (today - timedelta(days=1)).isoformat(), "家配")
+    db_path = tmp / "s10.db"
+    _setup_db(db_path, [("家配", (today - timedelta(days=1)).isoformat(), "sku")])
+    _use_db(db_path)
+    rdir2 = tmp / "s10rep2"
+    rdir2.mkdir()
+    stale_md, stale_js = _pair_at(rdir2, today - timedelta(days=7))
+    rep = ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir2)
+    cu = rep["report_cleanup"]
+    check(not stale_md.exists() and not stale_js.exists(), "dry-run 下旧报告仍被清理")
+    check(len(cu["deleted"]) == 2, "run 层报告清理结果写进报告")
+    check("报告日志清理" in ret.render_report(rep), "清理段落出现在人读报告中")
+    check(rep["stats"]["deleted_files"] == 0, "报告清理不影响快照 dry-run 的零删源文件")
+
+
+def _pair_at(rdir: Path, d: date) -> tuple[Path, Path]:
+    """在指定目录造一对报告文件（供 run 层场景用）。"""
+    stem = f"report-{d.isoformat()}"
+    md, js = rdir / f"{stem}.md", rdir / f"{stem}.json"
+    md.write_text("md", encoding="utf-8")
+    js.write_text("{}", encoding="utf-8")
+    return md, js
+
+
 def main() -> int:
     """跑全部场景并汇总。
 
@@ -459,6 +533,7 @@ def main() -> int:
         scenario_self_heal(tmp)
         scenario_dry_run_safe(tmp)
         scenario_vacuum(tmp)
+        scenario_report_cleanup(tmp)
 
     print("\n" + "=" * 70)
     print(f"断言：{_passed} 通过 / {len(_failed)} 失败")

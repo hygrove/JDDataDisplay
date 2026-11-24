@@ -30,17 +30,17 @@
 
     · 形态异常的源文件（读不出 / 提不出 key）**不被猜规则处理**，而是移进**隔离区**
       `{root}/_quarantine/`（同样在源表目录之外）。隔离区与归档区**各自独立**的清单，
-      且⛔ 隔离区**永不参与**归档区的 60 天清理（它等的不是清扫机，是人）。
+      且⛔ 隔离区**永不参与**归档区的 7 天清理（它等的不是清扫机，是人）。
     · 被隔离文件若持有**独有 key**（该 key 在同店同类的**保留集**里找不到来源），
       那批数据会变成**历史缺口或静默陈旧**——触发 **ERROR 级哨兵告警**。
       ⚠️ 哨兵**只报警不阻断**：该批批处理照常完成入库（ADR-0005）。
 
 本模块有两层：
     · **判定层**（`decide` / `build_retention` / `collect_file_keys`）——无 I/O 纯判定；
-    · **执行层**（`organize_files` / `rollback` + 隔离搬移 + 五段报告 + 60 天回收站清理）——
+    · **执行层**（`organize_files` / `rollback` + 隔离搬移 + 五段报告 + 7 天回收站清理）——
       真搬文件、写 write-ahead 清单、可回滚；每跑一次产出一份**五段报告**
       （归档 / 隔离 / 断档 / 哨兵告警 / 回收站清理，见 `render_report`），人读 md + 机读 json
-      内容一致；归档批次满 60 天（`RETENTION_DAYS`，按归档日期起算）由 `cleanup_expired`
+      内容一致；归档批次满 7 天（`RETENTION_DAYS`，按归档日期起算）由 `cleanup_expired`
       逐个送进系统**回收站**（⛔ 不是硬删），回收站不可用时降级为「只报告」。
     ⚠️ 执行层的安全默认是 **dry-run**（只出清单不搬文件）：首次归档是整个设计里规模最大的
     一次不可逆动作，必须先经人工过目（ADR-0002 / Q13）。只有显式 `--mode on`（或
@@ -761,7 +761,7 @@ VALID_MODES = (MODE_OFF, MODE_DRY_RUN, MODE_ON)
 ARCHIVE_DIR_NAME = "_archive"
 # 隔离区目录名：同样位于**数据源根目录**下（源表目录之外），文件按原名平铺。
 # ⚠️ 与归档区**相互独立**：不按批次分子目录、有自己独立的清单；且
-#   ⛔ 隔离区**永不参与**归档区的 60 天清理（ADR-0005/0006：隔离区里的文件是在等人判断的，
+#   ⛔ 隔离区**永不参与**归档区的 7 天清理（ADR-0005/0006：隔离区里的文件是在等人判断的，
 #   不是等清理的）。`iter_archive_batches()` 只枚举 `_archive/*`，结构上就扫不到隔离区。
 QUARANTINE_DIR_NAME = "_quarantine"
 MANIFEST_NAME = "manifest.json"
@@ -844,7 +844,7 @@ def _quarantine_manifest_path(root: Path) -> Path:
 
 
 def iter_archive_batches(root: Path | None = None) -> list[Path]:
-    """列出归档区下的**批次目录**（按名字排序），供工单 05 的 60 天清理遍历。
+    """列出归档区下的**批次目录**（按名字排序），供工单 05 的 7 天清理遍历。
 
     ⛔ 隔离区 `_quarantine/` **永不入清理候选**——它不在 `_archive/` 之下，本函数只枚举
     `_archive/*`，结构上就扫不到它（ADR-0005/0006）。工单 05 实现清理时直接复用本函数，
@@ -1070,12 +1070,12 @@ def find_gaps(files: dict[str, dict], decisions: list[dict]) -> list[dict]:
 
 
 # ==========================================================================
-# 回收站清理（60 天保留期）——报告第五段
+# 回收站清理（7 天保留期）——报告第五段
 # ==========================================================================
 #
 # 为什么是**回收站**而不是硬删（ADR-0006）：
 #   这条清理无人值守地持续跑，需要一个不依赖人在场的兜底层；而源表是从商家后台
-#   **可以重新下载**的产物，60 天前的数据早已被后续下载覆盖——被清掉的东西不是这世上
+#   **可以重新下载**的产物，7 天前的数据早已被后续下载覆盖——被清掉的东西不是这世上
 #   唯一的一份。但硬删不可逆，所以一律走系统回收站。
 #
 # 清理**只**遍历 `iter_archive_batches(root)`（只枚举 `_archive/*` 批次目录）：
@@ -1083,10 +1083,10 @@ def find_gaps(files: dict[str, dict], decisions: list[dict]) -> list[dict]:
 #   落地点（ADR-0005/0006）。⛔ 不要在别处另写目录枚举。
 
 # RETENTION_DAYS：归档批次的保留天数，**按归档日期起算**（批次目录名 `YYYY-MM-DD`）。
-# 边界口径：`age_days >= RETENTION_DAYS` 即视为「满 60 天」→ 清理。于是
-#   59 天 → 保留；60 天 / 61 天 → 进回收站。取 `>=` 而非 `>` 的理由：批次日期是**日期粒度**，
-#   「满 60 天」的自然含义是「第 60 天到了」；`>` 会把它拖到第 61 天才清，白等一天。
-RETENTION_DAYS = 60
+# 边界口径：`age_days >= RETENTION_DAYS` 即视为「满 7 天」→ 清理。于是
+#   6 天 → 保留；7 天 / 8 天 → 进回收站。取 `>=` 而非 `>` 的理由：批次日期是**日期粒度**，
+#   「满 7 天」的自然含义是「第 7 天到了」；`>` 会把它拖到第 8 天才清，白等一天。
+RETENTION_DAYS = 7
 
 # 清理账本：写在 `{root}/_archive/cleanup.json`（**文件**，不是目录——不会被
 # `iter_archive_batches` 当成批次）。与归档清单 `manifest.json` 各自独立，⛔ 不改后者结构。
@@ -1220,7 +1220,7 @@ def expired_archive_batches(root: Path | None = None, *, now: datetime | None = 
     Args:
         root: 数据源根目录；可选，默认 `config.POP_SOURCE_DIR`。
         now: 参考时刻；可选，默认当前 UTC 时间。
-        retention_days: 保留天数，默认 60。
+        retention_days: 保留天数，默认 7。
 
     Returns:
         list[tuple[str, int]]: 超期批次（按名字排序）；无超期批次时为空列表。
@@ -1251,7 +1251,7 @@ def plan_cleanup(root: Path | None = None, *, now: datetime | None = None,
     Args:
         root: 数据源根目录；可选，默认 `config.POP_SOURCE_DIR`。
         now: 参考时刻；可选，默认当前 UTC 时间。
-        retention_days: 保留天数，默认 60。
+        retention_days: 保留天数，默认 7。
 
     Returns:
         list[dict]: 每条 `{source_rel, batch, path(Path), age_days}`，按批次名 + 文件名排序。
@@ -1293,7 +1293,7 @@ def cleanup_expired(root: Path | None = None, *, now: datetime | None = None,
     Args:
         root: 数据源根目录；可选，默认 `config.POP_SOURCE_DIR`。
         now: 参考时刻；可选，默认当前 UTC 时间。
-        retention_days: 保留天数，默认 60。
+        retention_days: 保留天数，默认 7。
         recycle: 回收站函数（默认 `to_recycle_bin`）；可注入以便测试降级路径。
         dry_run: True 时只列候选、零副作用。
 
@@ -1466,7 +1466,7 @@ def build_report_document(report: dict) -> dict:
         f"隔离区：{q.get('dir', '')}",
         f"清单：{q.get('manifest', '')}",
         f"计划 {q.get('planned', 0)} 份，搬动 {q.get('moved', 0)} 份，失败 {q.get('failed', 0)} 份",
-        "（隔离区不参与归档区的 60 天清理：那里的文件在等人，不在等清扫机）",
+        "（隔离区不参与归档区的 7 天清理：那里的文件在等人，不在等清扫机）",
     ]
     if dry:
         q_lines.append("（dry-run 预演：⛔ 未搬动任何文件、未写清单）")
@@ -1756,7 +1756,7 @@ def organize_files(root: Path | None = None, *, mode: str | None = None,
         for e, _, _ in planned
     ]
 
-    # ② 隔离段（不再参与 60 天清理；见模块头 / iter_archive_batches 的说明）
+    # ② 隔离段（不再参与 7 天清理；见模块头 / iter_archive_batches 的说明）
     q_manifest_path = Path(report["quarantined"]["manifest"])
     q_manifest = read_manifest(q_manifest_path)
     if not q_manifest or q_manifest.get("corrupt"):

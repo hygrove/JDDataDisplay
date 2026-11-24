@@ -12,8 +12,8 @@
 搬进**归档区**；把**形态异常**文件搬进**隔离区**；被隔离文件若持有独有 key 则发 **ERROR 哨兵告警**（只报警、不阻断）。
 之后批处理照常跑，`daily_detail` 的每一格都必须**不变**（验收闸门 `verify_organize_acceptance.py` 逐格比对）。
 
-- 归档区：`ResourceData/_archive/{YYYY-MM-DD}/`（源表目录**之外**，可回滚，满 60 天进系统回收站）
-- 隔离区：`ResourceData/_quarantine/`（源表目录**之外**，等**人**处理，可回滚，⛔ 永不参与 60 天清理）
+- 归档区：`ResourceData/_archive/{YYYY-MM-DD}/`（源表目录**之外**，可回滚，满 7 天进系统回收站）
+- 隔离区：`ResourceData/_quarantine/`（源表目录**之外**，等**人**处理，可回滚，⛔ 永不参与 7 天清理）
 - 报告：`logs/organize/report-{YYYY-MM-DD}.md`（人读）+ `.json`（机读）
 
 ---
@@ -121,7 +121,7 @@ python -m backend.jobs.run_batch
 
 - 回滚**不覆盖**原位已有文件：若原位与归档 / 隔离副本**同时存在**，记为 `conflicts`（数据两侧都在，不丢），
   需要你手工决定留哪份。
-- 归档 / 隔离副本已不在（`failed` / 尚未搬 / 归档已被 60 天清理）记为 `missing`。
+- 归档 / 隔离副本已不在（`failed` / 尚未搬 / 归档已被 7 天清理）记为 `missing`。
 - 回滚会打印**来源拆分**（归档区搬回几份 / 隔离区搬回几份），每条结果也标了来源是 `archive` 还是 `quarantine`。
 - 两份清单**互不干扰**：回滚隔离文件只改 `_quarantine/manifest.json`，归档清单**一字不动**（反之亦然）。
   两份清单是各自唯一的追溯依据，不会被对方悄悄改写。
@@ -144,16 +144,16 @@ python -m backend.jobs.run_batch
   `status`：`planned → done`（搬成功）/ `failed`（搬失败）/ `rolled_back`（已回滚）。
 - 隔离清单：`ResourceData/_quarantine/manifest.json` —— 隔离区**唯一**的追溯与回滚依据（平铺、不分批次）。
   条目形状与归档清单**同构**，只是目的地字段是 `quarantine_rel`、`status` 同样含 `rolled_back`。
-- 清理账本：`ResourceData/_archive/cleanup.json` —— 60 天清理的 write-ahead 账本（与归档清单**分开**）。
+- 清理账本：`ResourceData/_archive/cleanup.json` —— 7 天清理的 write-ahead 账本（与归档清单**分开**）。
 - 🔴 **清单缺失或损坏 ⇒ 那批归档 / 那批隔离等同于不可回滚**（ADR-0002 / 0003）。
   ⛔ 不要删、不要覆盖 `manifest.json` / `cleanup.json`；备份 `ResourceData` 时把它们一起带上。
 
 ---
 
-## 5. 60 天后的行为：进**系统回收站**，不是硬删
+## 5. 7 天后的行为：进**系统回收站**，不是硬删
 
-- 保留期从**归档日期**起算（批次目录名 `YYYY-MM-DD`）。口径：`已存天数 >= 60` 即清理
-  （第 60 天到 = 满 60 天；59 天保留）。
+- 保留期从**归档日期**起算（批次目录名 `YYYY-MM-DD`）。口径：`已存天数 >= 7` 即清理
+  （第 7 天到 = 满 7 天；6 天保留）。
 - 清理**逐个**把超期批次里的文件送进 **Windows 系统回收站**（stdlib `ctypes` 调 `SHFileOperationW` + `FOF_ALLOWUNDO`），
   **可还原**。⛔ 不是硬删除。
 - **降级**：回收站不可用（网络卷 / 被禁用）时，本次只在报告里列出（`deferred`），⛔ 不硬删、不中断批处理。
@@ -174,7 +174,7 @@ python -m backend.jobs.run_batch
 报告与批处理日志同类位置（`logs/` 已被 `.gitignore` 忽略），不必去两个地方找。五段：
 
 1. **归档**：计划 / 搬动 / 失败份数 + 每条 `原路径 → 归档后路径`
-2. **隔离**：同上（隔离区永不参与 60 天清理）
+2. **隔离**：同上（隔离区永不参与 7 天清理）
 3. **断档**：未被覆盖的日期区间（只报告、零动作）
 4. **哨兵告警**：被隔离文件持有独有 key 时的 ERROR 清单
 5. **回收站清理**：超期批次 / 待清理 / 已入回收站 / 降级说明 / 容量风险提醒

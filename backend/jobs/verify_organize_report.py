@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""工单 05 的验证：整理器的「五段报告 + 断档检测 + 60 天回收站清理」。
+"""工单 05 的验证：整理器的「五段报告 + 断档检测 + 7 天回收站清理」。
 
 为什么需要它：
     工单 05 之前，整理器只把**结构化事实**算进 `organize_files()` 的返回值（工单 03/04 的
@@ -8,7 +8,7 @@
       · **五段报告**（归档 / 隔离 / 断档 / 哨兵告警 / 回收站清理）——人读 md + 机读 json，
         两者**内容一致**。它是无人值守运行里唯一的「事后可追溯」载体（ADR-0002）；
       · **断档检测**——日期轴上没人覆盖的区间被列出，且**零动作**（⛔ 不补下载、不搬文件）；
-      · **60 天回收站清理**——归档批次满 60 天（按归档日期起算）逐个送进系统回收站
+      · **7 天回收站清理**——归档批次满 7 天（按归档日期起算）逐个送进系统回收站
         （⛔ 不是硬删，ADR-0006），回收站不可用时降级为「只报告」。
 
     🔴 两条最容易被写假的验收项，本脚本用**可断言的形式**钉死：
@@ -23,7 +23,7 @@
 覆盖工单 05 的 6 项验收（全部在临时目录的源根副本上执行）：
     1. 五段报告齐全、顺序固定、人读 md + 机读 json 内容一致
     2. 断档：已知缺口被列出，且**零动作**（文件没搬、决策没改）
-    3. 60 天边界：59 天保留 / 60、61 天进回收站（口径 `>= 60`）
+    3. 7 天边界：6 天保留 / 7、8 天进回收站（口径 `>= 7`）
     4. 回收站不可用 → 降级为「只在报告里列出」、⛔ 不静默失败、⛔ 不硬删、⛔ 不中断
     5. 报告提示回收站容量驱逐风险
     6. 隔离区不被清理（靠 `iter_archive_batches` 的结构性保证 + 断言论证）
@@ -252,16 +252,16 @@ def evidence_gaps_report_and_zero_action(base: Path, tmp: Path, ck: vo.Checker) 
 
 
 # ==========================================================================
-# 证据 5：60 天边界（59 保留 / 60、61 进回收站）
+# 证据 5：7 天边界（6 保留 / 7、8 进回收站）
 # ==========================================================================
 
 def evidence_retention_boundary(tmp: Path, ck: vo.Checker) -> None:
-    """造 59/60/61 天三个批次，验证边界口径是 `>= 60`（不是 `> 60`）。"""
+    """造 6/7/8 天三个批次，验证边界口径是 `>= 7`（不是 `> 7`）。"""
     src = tmp / "retention"
     _seed_table(src)
     today = BATCH_NOW.date()
-    ages = {59: today - timedelta(days=59), 60: today - timedelta(days=60),
-            61: today - timedelta(days=61)}
+    ages = {6: today - timedelta(days=6), 7: today - timedelta(days=7),
+            8: today - timedelta(days=8)}
     for age, day in ages.items():
         _make_batch(src, day, files=(f"归档_{age}天.xlsx",))
 
@@ -278,24 +278,24 @@ def evidence_retention_boundary(tmp: Path, ck: vo.Checker) -> None:
 
     sec = organize.cleanup_expired(src, now=BATCH_NOW, recycle=spy_bin, dry_run=False)
 
-    print("--- 证据 5：60 天边界（口径 age_days >= 60）---")
-    print(f"批次（59/60/61 天）：{[ages[a].isoformat() for a in (59, 60, 61)]}")
+    print("--- 证据 5：7 天边界（口径 age_days >= 7）---")
+    print(f"批次（6/7/8 天）：{[ages[a].isoformat() for a in (6, 7, 8)]}")
     print(f"超期批次 = {sec['batches']}；候选 {sec['candidates']}；进回收站 {sec['recycled']}；"
           f"失败 {sec['failed']}")
     print(f"实际进回收站的：{calls}")
     print(f"账本首写状态：{ledger_first_status.get('statuses')}")
 
-    ck.check(sec["batches"] == sorted([ages[60].isoformat(), ages[61].isoformat()]),
-             "超期批次 = 60 天 + 61 天两个（59 天不算超期）", str(sec["batches"]))
+    ck.check(sec["batches"] == sorted([ages[7].isoformat(), ages[8].isoformat()]),
+             "超期批次 = 7 天 + 8 天两个（6 天不算超期）", str(sec["batches"]))
     ck.check(sec["candidates"] == 2 and sec["recycled"] == 2 and sec["failed"] == 0,
              "候选 2、进回收站 2、失败 0", str({k: sec[k] for k in ('candidates', 'recycled', 'failed')}))
-    ck.check(set(calls) == {"归档_60天.xlsx", "归档_61天.xlsx"},
-             "进回收站的是 60 天与 61 天两批，59 天那份未动", str(calls))
-    ck.check((src / organize.ARCHIVE_DIR_NAME / ages[59].isoformat() / "归档_59天.xlsx").is_file(),
-             "59 天批次的文件保留在原归档目录")
-    ck.check(not (src / organize.ARCHIVE_DIR_NAME / ages[60].isoformat() / "归档_60天.xlsx").exists()
-             and not (src / organize.ARCHIVE_DIR_NAME / ages[61].isoformat() / "归档_61天.xlsx").exists(),
-             "60 / 61 天批次的文件已离开归档目录（进了回收站）")
+    ck.check(set(calls) == {"归档_7天.xlsx", "归档_8天.xlsx"},
+             "进回收站的是 7 天与 8 天两批，6 天那份未动", str(calls))
+    ck.check((src / organize.ARCHIVE_DIR_NAME / ages[6].isoformat() / "归档_6天.xlsx").is_file(),
+             "6 天批次的文件保留在原归档目录")
+    ck.check(not (src / organize.ARCHIVE_DIR_NAME / ages[7].isoformat() / "归档_7天.xlsx").exists()
+             and not (src / organize.ARCHIVE_DIR_NAME / ages[8].isoformat() / "归档_8天.xlsx").exists(),
+             "7 / 8 天批次的文件已离开归档目录（进了回收站）")
     ck.check(ledger_first_status.get("statuses", []) == [organize.STATUS_PLANNED] * 2,
              "write-ahead：第一个文件进回收站前，整批候选已 planned 落盘",
              str(ledger_first_status))
@@ -421,7 +421,7 @@ def evidence_quarantine_not_cleaned(tmp: Path, ck: vo.Checker) -> None:
 
 def cmd_selftest(_args) -> int:
     """在临时目录里把证据 1–8 全跑一遍（每项用独立源根副本）。"""
-    ck = vo.Checker("工单 05 自证：五段报告 + 断档 + 60 天回收站清理")
+    ck = vo.Checker("工单 05 自证：五段报告 + 断档 + 7 天回收站清理")
     tmp = Path(tempfile.mkdtemp(prefix="verify_organize_report_"))
     try:
         base = tmp / "base"
@@ -561,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
     """构造命令行解析器。"""
     p = argparse.ArgumentParser(
         prog="verify_organize_report.py",
-        description="工单 05 验证：五段报告 + 断档 + 60 天回收站清理。",
+        description="工单 05 验证：五段报告 + 断档 + 7 天回收站清理。",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("selftest", help="在临时目录里跑证据 1–8")
