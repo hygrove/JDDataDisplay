@@ -922,9 +922,9 @@ def render_report(rep: dict[str, object]) -> str:
         lines.append("## 7. 报告日志清理（7 天保留期）")
         lines.append("")
         lines.append(f"- 保留期：{cleanup.get('retention_days', REPORT_RETENTION_DAYS)} 天"
-                     "（md + json 成对硬删，⛔ 不进回收站）")
-        lines.append(f"- 超期候选 **{len(cleanup.get('candidates', []))}** 份；"
-                     f"已删除 **{len(cleanup.get('deleted', []))}** 份")
+                     "（md / json 逐份硬删，⛔ 不进回收站）")
+        lines.append(f"- 超期候选 **{len(cleanup.get('candidates', []))}** 个文件；"
+                     f"已删除 **{len(cleanup.get('deleted', []))}** 个文件")
         if cleanup.get("skipped"):
             lines.append(f"- 日期解析不出、跳过：{', '.join(cleanup['skipped'])}")
         if cleanup.get("failed"):
@@ -956,7 +956,7 @@ def write_report(rep: dict[str, object], report_dir: Path | None = None) -> tupl
 
 def cleanup_old_reports(report_dir: Path, *, now: date | None = None,
                         retention_days: int = REPORT_RETENTION_DAYS) -> dict[str, object]:
-    """清理超期报告：report-YYYY-MM-DD.md + .json 成对硬删（⛔ 不进回收站）。
+    """清理超期报告：report-YYYY-MM-DD.{md,json} 逐份硬删（⛔ 不进回收站）。
 
     报告是可再生日志，与归档副本（回收站软删）语义不同。
     日期解析不出的文件跳过；边界 `age >= retention_days`（7 天到即清）。
@@ -968,6 +968,12 @@ def cleanup_old_reports(report_dir: Path, *, now: date | None = None,
 
     Returns:
         dict: retention_days / candidates / deleted / skipped / failed / ok。
+
+    Raises:
+        无：单份删除失败记入 failed，不抛出。
+
+    Example:
+        >>> cleanup_old_reports(Path("logs/inventory-retention"), now=date(2026, 11, 24))
     """
     today = now or date.today()
     candidates: list[Path] = []
@@ -1084,8 +1090,9 @@ def run(root: Path | None = None, mode: str | None = None,
     rep["stats"] = stats
     if not dry_run:
         rep["verify"] = verify(decision, root, manifest=stats.get("manifest") or [])
-    md_path, _ = write_report(rep, report_dir)
-    rep["report_cleanup"] = cleanup_old_reports(md_path.parent)
+    out_dir = Path(report_dir) if report_dir is not None else _default_report_dir(root)
+    rep["report_cleanup"] = cleanup_old_reports(out_dir)
+    write_report(rep, out_dir)
     return rep
 
 

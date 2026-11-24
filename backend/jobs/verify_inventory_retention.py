@@ -452,11 +452,7 @@ def scenario_report_cleanup(tmp: Path) -> None:
     today = _dt.now().date()
 
     def _pair(d: date) -> tuple[Path, Path]:
-        stem = f"report-{d.isoformat()}"
-        md, js = rdir / f"{stem}.md", rdir / f"{stem}.json"
-        md.write_text("md", encoding="utf-8")
-        js.write_text("{}", encoding="utf-8")
-        return md, js
+        return _pair_at(rdir, d)
 
     # 边界：6 天保留 / 7、8 天清；再加一份只有 md 的孤立文件 + 解析不出的畸形名
     keep_md, keep_js = _pair(today - timedelta(days=6))
@@ -502,6 +498,13 @@ def scenario_report_cleanup(tmp: Path) -> None:
     check(not stale_md.exists() and not stale_js.exists(), "dry-run 下旧报告仍被清理")
     check(len(cu["deleted"]) == 2, "run 层报告清理结果写进报告")
     check("报告日志清理" in ret.render_report(rep), "清理段落出现在人读报告中")
+    # 🔴 落盘字节断言（防假绿）：内存 rep 有字段不代表磁盘文件有
+    import json as _json
+    on_disk = _json.loads((rdir2 / f"report-{_dt.now().date().isoformat()}.json").read_text(encoding="utf-8"))
+    check("report_cleanup" in on_disk, "落盘 json 含 report_cleanup 字段")
+    check(len(on_disk["report_cleanup"]["deleted"]) == 2, "落盘 json 的清理结果与内存一致")
+    md_text = (rdir2 / f"report-{_dt.now().date().isoformat()}.md").read_text(encoding="utf-8")
+    check("## 7. 报告日志清理" in md_text, "落盘 md 含第 7 段（不是只在内存对象里）")
     check(rep["stats"]["deleted_files"] == 0, "报告清理不影响快照 dry-run 的零删源文件")
 
 

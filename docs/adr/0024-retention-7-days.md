@@ -24,7 +24,7 @@
 
 2. 库存淘汰报告新增 **7 天**保留期：`REPORT_RETENTION_DAYS = 7`，
    由 `cleanup_old_reports()` 扫描 `report-YYYY-MM-DD.{md,json}`，
-   `age >= 7` 的 md + json 成对删除；日期解析不出的文件跳过；边界与归档区一致。
+   `age >= 7` 的 md / json 逐份删除（同日的 md 与 json 会一并过期、各自独立清除）；日期解析不出的文件跳过；边界与归档区一致。
    每次 `run()` 写完报告后执行，包括 `dry-run` 模式。
 
 3. 两套清理的**删除方式刻意不同**：
