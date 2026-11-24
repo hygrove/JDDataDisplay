@@ -446,6 +446,7 @@ def scenario_report_cleanup(tmp: Path) -> None:
     """场景 10：报告日志保留 7 天。"""
     print("\n[10] 报告日志保留 7 天")
     from datetime import datetime as _dt
+    import json as _json
 
     rdir = tmp / "s10rep"
     rdir.mkdir()
@@ -469,20 +470,20 @@ def scenario_report_cleanup(tmp: Path) -> None:
     check(result["ok"], "清理无失败")
     check(result["retention_days"] == 7, "保留期常量为 7 天")
     check(keep_md.is_file() and keep_js.is_file(), "6 天报告保留（md + json 都在）")
-    check(not old7_md.exists() and not old7_js.exists(), "7 天报告 md + json 成对删除")
-    check(not old8_md.exists() and not old8_js.exists(), "8 天报告 md + json 成对删除")
+    check(not old7_md.exists() and not old7_js.exists(), "7 天报告 md + json 都被删")
+    check(not old8_md.exists() and not old8_js.exists(), "8 天报告 md + json 都被删")
     check(not orphan.exists(), "9 天的孤立 md 也被删（按文件维度独立清理）")
     check(odd.is_file() and "report-not-a-date.md" in result["skipped"],
           "日期解析不出的报告跳过、不删")
     check(unrelated.is_file(), "非报告文件（notes.txt）不被碰")
-    check(len(result["deleted"]) == 5, f"共删 5 份（实得 {len(result['deleted'])}）")
+    check(len(result["deleted"]) == 5, f"共删 5 个文件（实得 {len(result['deleted'])}）")
 
     # 幂等：再跑一次零删除
     again = ret.cleanup_old_reports(rdir, now=today)
     check(again["deleted"] == [] and again["candidates"] == [], "再跑一次零删除（幂等）")
     check(keep_md.is_file() and keep_js.is_file(), "幂等后保留的报告仍在")
 
-    # run 层接入：dry-run 也清旧报告（报告过期与快照淘汰是两件事）
+    # run 层：只有 on + cleanup_reports=True 才清；dry-run 永不清理
     src = tmp / "s10src"
     src.mkdir()
     _make_xlsx(src / f"{(today - timedelta(days=1)).isoformat()}家配自营库存明细.xlsx",
@@ -490,30 +491,40 @@ def scenario_report_cleanup(tmp: Path) -> None:
     db_path = tmp / "s10.db"
     _setup_db(db_path, [("家配", (today - timedelta(days=1)).isoformat(), "sku")])
     _use_db(db_path)
+
     rdir2 = tmp / "s10rep2"
     rdir2.mkdir()
     stale_md, stale_js = _pair_at(rdir2, today - timedelta(days=7))
-    rep = ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir2, cleanup_reports=True)
-    cu = rep["report_cleanup"]
-    check(not stale_md.exists() and not stale_js.exists(), "dry-run 下旧报告仍被清理")
+    rep_run = ret.run(root=src, mode="on", keep_days=1, report_dir=rdir2, cleanup_reports=True)
+    cu = rep_run["report_cleanup"]
+    check(not stale_md.exists() and not stale_js.exists(),
+          "on + cleanup_reports=True 时旧报告被清理")
     check(len(cu["deleted"]) == 2, "run 层报告清理结果写进报告")
-    check("报告日志清理" in ret.render_report(rep), "清理段落出现在人读报告中")
+    check("报告日志清理" in ret.render_report(rep_run), "清理段落出现在人读报告中")
+
     # 🔴 落盘字节断言（防假绿）：内存 rep 有字段不代表磁盘文件有
-    import json as _json
-    on_disk = _json.loads((rdir2 / f"report-{_dt.now().date().isoformat()}.json").read_text(encoding="utf-8"))
+    on_disk = _json.loads((rdir2 / f"report-{today.isoformat()}.json").read_text(encoding="utf-8"))
     check("report_cleanup" in on_disk, "落盘 json 含 report_cleanup 字段")
     check(len(on_disk["report_cleanup"]["deleted"]) == 2, "落盘 json 的清理结果与内存一致")
-    md_text = (rdir2 / f"report-{_dt.now().date().isoformat()}.md").read_text(encoding="utf-8")
+    md_text = (rdir2 / f"report-{today.isoformat()}.md").read_text(encoding="utf-8")
     check("## 7. 报告日志清理" in md_text, "落盘 md 含第 7 段（不是只在内存对象里）")
-    check(rep["stats"]["deleted_files"] == 0, "报告清理不影响快照 dry-run 的零删源文件")
+    check(rep_run["stats"]["deleted_files"] == 0, "报告清理不额外删快照文件")
 
-    # 🔴 默认不清理：不传 cleanup_reports 时不得碰报告目录（2026-11-24 生产误清事故的回归钉）
+    # 🔴 回归钉 1：默认调用（不传 cleanup_reports）不得碰报告目录
     rdir3 = tmp / "s10rep3"
     rdir3.mkdir()
     guarded_md, guarded_js = _pair_at(rdir3, today - timedelta(days=30))
     ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir3)
     check(guarded_md.is_file() and guarded_js.is_file(),
           "默认调用（不传 cleanup_reports）不清理报告目录")
+
+    # 🔴 回归钉 2：dry-run + cleanup_reports=True 也不清理（零副作用）
+    rdir4 = tmp / "s10rep4"
+    rdir4.mkdir()
+    dry_md, dry_js = _pair_at(rdir4, today - timedelta(days=30))
+    ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir4, cleanup_reports=True)
+    check(dry_md.is_file() and dry_js.is_file(),
+          "dry-run + cleanup_reports=True 也不清理（零副作用）")
 
 
 def _pair_at(rdir: Path, d: date) -> tuple[Path, Path]:

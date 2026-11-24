@@ -960,6 +960,7 @@ def cleanup_old_reports(report_dir: Path, *, now: date | None = None,
 
     报告是可再生日志，与归档副本（回收站软删）语义不同。
     日期解析不出的文件跳过；边界 `age >= retention_days`（7 天到即清）。
+    ⛔ 硬删：报告是可再生日志，不进回收站。
 
     Args:
         report_dir: 报告目录。
@@ -970,7 +971,7 @@ def cleanup_old_reports(report_dir: Path, *, now: date | None = None,
         dict: retention_days / candidates / deleted / skipped / failed / ok。
 
     Raises:
-        无：单份删除失败记入 failed，不抛出。
+        OSError: 目录本身不可读（iterdir 失败）；单份删除失败只记入 failed。
 
     Example:
         >>> cleanup_old_reports(Path("logs/inventory-retention"), now=date(2026, 11, 24))
@@ -1052,9 +1053,10 @@ def run(root: Path | None = None, mode: str | None = None,
         keep_days: 每店保留天数；None = 按环境变量（默认 1）。
         apply_now: True 时等价于 `mode=on`（真删）；用于 CLI 的 `--apply`。
         report_dir: 报告落盘目录；None = 默认位置。
-        cleanup_reports: True 时顺带清理超期报告（7 天）。
+        cleanup_reports: True 且非 dry-run 时顺带清理超期报告（7 天）。
             ⛔ 默认 False：这是**运维动作**，只有每日批处理显式开启；
             测试 / API 刷新调用时不得隐式清理生产报告目录。
+            ⛔ dry-run 永不清理：与「dry-run 零副作用」约定一致。
 
     Returns:
         dict[str, object]: 报告数据（含 decision / stats / verify）。
@@ -1095,7 +1097,7 @@ def run(root: Path | None = None, mode: str | None = None,
     if not dry_run:
         rep["verify"] = verify(decision, root, manifest=stats.get("manifest") or [])
     out_dir = Path(report_dir) if report_dir is not None else _default_report_dir(root)
-    if cleanup_reports:
+    if cleanup_reports and not dry_run:
         rep["report_cleanup"] = cleanup_old_reports(out_dir)
     write_report(rep, out_dir)
     return rep

@@ -187,12 +187,12 @@
 - `verify_organize_decision.py`（工单 02）：判定层与真实规则 / 真实摄入结果对得上（5 项证据）。
 - `verify_organize_execute.py`（工单 03）：执行层（真搬文件 / write-ahead 清单 / 幂等 / 可回滚 / 逐格不变）。
 - `verify_organize_quarantine.py`（工单 04）：隔离 + 哨兵（被隔离文件独有 key → ERROR 告警）。
-- `verify_organize_report.py`（工单 05）：五段报告 + 断档检测 + 60 天回收站清理。
+- `verify_organize_report.py`（工单 05）：五段报告 + 断档检测 + 7 天回收站清理。
 - `verify_organize_acceptance.py`（工单 06，即原 `accept` 闸门）：全量端到端 A/B 双库逐格不变 + `processed_file` 核对 + 汇总报告。
 - `verify_organize_rollback.py`（工单 07）：隔离文件回滚通道（`rollback()` 同时遍历归档与隔离清单）。
 
 ### 后端 · 库存快照淘汰
-- `backend/jobs/verify_inventory_retention.py`（`python -m backend.jobs.verify_inventory_retention`）——**9 类**场景：保留集判定（含落后店降级）、损坏文件不删、同店同日多文件不删、健康检查门控、执行后三集合相等、幂等、**中断自愈**（④-1/④-2 后崩溃重跑收敛）、dry-run 零副作用、VACUUM 回收磁盘。全程临时目录造 fixture，⛔ 不碰生产数据。
+- `backend/jobs/verify_inventory_retention.py`（`python -m backend.jobs.verify_inventory_retention`）——**10 类**场景：报告日志 7 天保留、保留集判定（含落后店降级）、损坏文件不删、同店同日多文件不删、健康检查门控、执行后三集合相等、幂等、**中断自愈**（④-1/④-2 后崩溃重跑收敛）、dry-run 零副作用、VACUUM 回收磁盘。全程临时目录造 fixture，⛔ 不碰生产数据。
 
 ### 后端 · 单元/纯函数测试（stdlib `unittest`，⛔ 无 pytest）
 - `backend/tests/test_alert_rules.py`：预警三档 / 可信销速三级估计 / 补货量。
