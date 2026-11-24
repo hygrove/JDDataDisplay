@@ -1042,7 +1042,8 @@ def plan_keep_set(root: Path | None = None, keep_days: int | None = None) -> set
 
 def run(root: Path | None = None, mode: str | None = None,
         keep_days: int | None = None, apply_now: bool = False,
-        report_dir: Path | None = None) -> dict[str, object]:
+        report_dir: Path | None = None,
+        cleanup_reports: bool = False) -> dict[str, object]:
     """跑一次库存快照淘汰（探测 → 决策 → 门控 → 执行 → 核对）。
 
     Args:
@@ -1051,6 +1052,9 @@ def run(root: Path | None = None, mode: str | None = None,
         keep_days: 每店保留天数；None = 按环境变量（默认 1）。
         apply_now: True 时等价于 `mode=on`（真删）；用于 CLI 的 `--apply`。
         report_dir: 报告落盘目录；None = 默认位置。
+        cleanup_reports: True 时顺带清理超期报告（7 天）。
+            ⛔ 默认 False：这是**运维动作**，只有每日批处理显式开启；
+            测试 / API 刷新调用时不得隐式清理生产报告目录。
 
     Returns:
         dict[str, object]: 报告数据（含 decision / stats / verify）。
@@ -1091,7 +1095,8 @@ def run(root: Path | None = None, mode: str | None = None,
     if not dry_run:
         rep["verify"] = verify(decision, root, manifest=stats.get("manifest") or [])
     out_dir = Path(report_dir) if report_dir is not None else _default_report_dir(root)
-    rep["report_cleanup"] = cleanup_old_reports(out_dir)
+    if cleanup_reports:
+        rep["report_cleanup"] = cleanup_old_reports(out_dir)
     write_report(rep, out_dir)
     return rep
 

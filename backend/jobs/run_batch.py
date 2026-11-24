@@ -185,7 +185,9 @@ def run_once() -> BatchStatus:
             # ⚠️ 放在**批处理尾**：淘汰末尾会跑 VACUUM（重写整个库、需要独占锁），
             #    放最后能让它的持锁窗口落在批处理的非并发时段，冲突概率最低。
             try:
-                ret_result = retention_mod.run()
+                # cleanup_reports=True：只有每日批处理负责报告目录的 7 天清理，
+                # ⛔ API 刷新 / 测试调用 run() 不得隐式清生产报告（2026-11-24 事故教训）。
+                ret_result = retention_mod.run(cleanup_reports=True)
                 print(f"[inventory-retention] {ret_result['mode']}：保留 "
                       f"{sum(len(v) for v in ret_result['decision'].keep.values())} 份，"
                       f"待删 {len(ret_result['decision'].drop)} 份，"

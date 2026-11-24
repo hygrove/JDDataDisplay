@@ -493,7 +493,7 @@ def scenario_report_cleanup(tmp: Path) -> None:
     rdir2 = tmp / "s10rep2"
     rdir2.mkdir()
     stale_md, stale_js = _pair_at(rdir2, today - timedelta(days=7))
-    rep = ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir2)
+    rep = ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir2, cleanup_reports=True)
     cu = rep["report_cleanup"]
     check(not stale_md.exists() and not stale_js.exists(), "dry-run 下旧报告仍被清理")
     check(len(cu["deleted"]) == 2, "run 层报告清理结果写进报告")
@@ -506,6 +506,14 @@ def scenario_report_cleanup(tmp: Path) -> None:
     md_text = (rdir2 / f"report-{_dt.now().date().isoformat()}.md").read_text(encoding="utf-8")
     check("## 7. 报告日志清理" in md_text, "落盘 md 含第 7 段（不是只在内存对象里）")
     check(rep["stats"]["deleted_files"] == 0, "报告清理不影响快照 dry-run 的零删源文件")
+
+    # 🔴 默认不清理：不传 cleanup_reports 时不得碰报告目录（2026-11-24 生产误清事故的回归钉）
+    rdir3 = tmp / "s10rep3"
+    rdir3.mkdir()
+    guarded_md, guarded_js = _pair_at(rdir3, today - timedelta(days=30))
+    ret.run(root=src, mode="dry-run", keep_days=1, report_dir=rdir3)
+    check(guarded_md.is_file() and guarded_js.is_file(),
+          "默认调用（不传 cleanup_reports）不清理报告目录")
 
 
 def _pair_at(rdir: Path, d: date) -> tuple[Path, Path]:
