@@ -4,6 +4,8 @@
 // 两个视图共用同一份实现，避免各写一套规则导致口径漂移。
 // 纯函数：不碰网络、不碰 DOM，可直接用 node 断言（frontend/verify_inventory_display.mjs）。
 
+import type { InventoryRefreshResult } from "../types";
+
 /** 缩略图尺寸（像素）。与矩阵表一致：商品图是 1:1 正方形，缩略图按 1:1 铺满展示框。 */
 export const THUMB_SIZE = 120;
 
@@ -199,4 +201,54 @@ export function gapFlagTitle(
   const loss = Number.isFinite(lostSales) ? Number(lostSales) : 0;
   const stockout = Math.max(0, w - a);
   return `周期${w} 天仅 ${a} 天有货（缺货 ${stockout} 天），估算缺货损失 ${loss} 件`;
+}
+
+/**
+ * 刷新结果的**删除概要**文案（状态胶囊用）。
+ *
+ * @remarks
+ * 口径（ADR-0028 决策 3）：
+ * - `retention_deleted_files` / `retention_deleted_rows` 是「**实际**删除量」，
+ *   dry-run 下恒为 0；
+ * - `retention_dropped` / `retention_dropped_rows` 是「**计划**清理量」，
+ *   两种模式下口径一致（都是删前计数）。
+ *
+ * 因此判定分两档：真删了 → 说删了多少；没删但有计划 → 说将删多少；
+ * 两者皆无 → 返回空串（调用方回落到后端的 `reason`）。
+ *
+ * ⚠️ 自己写格式化，不复用通用 formatter：这里的 0 有「没删」与「删了 0 行」
+ * 两种含义，不能一律显示成 `--`。
+ *
+ * @param r - 后端刷新结果。
+ * @returns 删除概要短语；无可报告的删除动作时返回空串。
+ */
+export function refreshSummary(r: InventoryRefreshResult): string {
+  const deletedFiles = r.retention_deleted_files ?? 0;
+  if (deletedFiles > 0) {
+    return `已清理 ${deletedFiles} 份旧快照 · ${r.retention_deleted_rows ?? 0} 行`;
+  }
+  const droppedFiles = r.retention_dropped ?? 0;
+  if (droppedFiles > 0) {
+    const rows = r.retention_dropped_rows ?? 0;
+    return rows > 0
+      ? `${droppedFiles} 份旧快照待清理 · ${rows} 行`
+      : `${droppedFiles} 份旧快照待清理`;
+  }
+  return "";
+}
+
+/**
+ * 刷新结果里「后置核对未通过」的提示文案。
+ *
+ * @remarks
+ * 淘汰是真删不可逆动作，删完会逐份核对「删的确实是这份」（ai-rules §6 步骤 4）。
+ * 核对不通过 = 删除后状态与预期不一致，属**需要人看一眼**的异常，不能埋在日志里。
+ *
+ * @param r - 后端刷新结果。
+ * @returns 提示文案；核对通过（或未执行核对）时返回空串。
+ */
+export function refreshVerifyWarning(r: InventoryRefreshResult): string {
+  if (r.retention_verify_ok !== false) return "";
+  const n = r.retention_verify_problems?.length ?? 0;
+  return `删除后核对未通过（${n} 项），请检查库存数据`;
 }

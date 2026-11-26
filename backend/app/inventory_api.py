@@ -28,6 +28,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from . import matrix_export
+from ..jobs import config
 from . import restock_export
 from ..jobs import db as jobdb
 from ..jobs import erp_map as erp_map_mod
@@ -359,6 +360,11 @@ def get_meta() -> dict[str, Any]:
     `shop_dates` 是**每店各自最新**的快照日期（ADR-0015 的 per-shop 保留口径）：
     某店当天漏下载时它停在上一份，各店日期可能不同 ⇒ 前端按店分别标注，
     不给一个跨店的单一「数据截至」。
+
+    `source_dir` / `db_path` 是只读诊断字段（库存源目录与库文件路径）。它们的用途是
+    **自证隔离**：2026-11-26 起刷新按钮会真删旧快照（ADR-0028），验收脚本据此断言
+    自己连的是隔离实例，⛔ 不会误删生产快照；同时也让运维一眼看出「这份数据来自
+    哪个目录、存在哪个库里」。
     """
     conn = _conn()
     try:
@@ -375,6 +381,11 @@ def get_meta() -> dict[str, Any]:
         "shops": shops,
         "dates": dates,
         "shop_dates": shop_dates,
+        "source_dir": str(config.INVENTORY_SOURCE_DIR),
+        # ⚠️ 用 db 模块的那份（它才是**实际连的库**）：db.py 在 import 时拷贝了
+        #    config.DB_PATH，测试里 monkeypatch 的是 db.DB_PATH ——
+        #    报 config 的值会与真实用库不一致，削弱验收脚本的隔离自证。
+        "db_path": str(jobdb.DB_PATH),
     }
 
 

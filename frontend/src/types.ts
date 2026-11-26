@@ -330,6 +330,23 @@ export interface InventoryRefreshResult {
   retention_kept: number;
   /** 淘汰决策里待删的文件数 */
   retention_dropped: number;
+  /** 实际删除的旧快照源文件数；dry-run 下恒为 0 */
+  retention_deleted_files: number;
+  /** 实际删除的库行数（inventory_daily + inventory_city_slow）；dry-run 下恒为 0 */
+  retention_deleted_rows: number;
+  /** 计划清理的库行数（两种模式口径一致：都是删前计数） */
+  retention_dropped_rows: number;
+  /**
+   * 后置核对（逐份核对「删的确实是这份」）是否通过；dry-run 下恒为 true。
+   *
+   * @remarks
+   * ⚠️ 后端**未重启**时（改了代码但服务还是旧进程），响应里没有这批新字段 ⇒
+   * 判定层按「缺失即降级」处理（不报错、不显示删除概要），见
+   * `src/modules/inventory.ts` 的 `refreshSummary` / `refreshVerifyWarning`。
+   */
+  retention_verify_ok: boolean;
+  /** 核对未通过的问题明细（空数组 = 通过） */
+  retention_verify_problems: string[];
   /** 本次新生成的缩略图文件数 */
   thumbs: number;
   /** 本次刷新总耗时（秒） */
@@ -483,6 +500,23 @@ export interface InventoryMeta {
    * 某店当天漏下载时它停在上一份。故前端按店分别标注日期，不给跨店单一「数据截至」。
    */
   shop_dates: Record<string, string>;
+  /**
+   * 库存源目录（后端绝对路径，只读诊断字段）。
+   *
+   * @remarks
+   * 用途：①运维一眼看出「这份数据来自哪个目录」；②刷新按钮的真浏览器验收脚本据此
+   * **自证隔离**——刷新会真删旧快照源文件（ADR-0028），连到生产实例就会删生产快照，
+   * 故脚本必须先确认它连的不是生产目录。
+   */
+  source_dir?: string | null;
+  /**
+   * 数据库文件路径（后端绝对路径，只读诊断字段）。
+   *
+   * @remarks
+   * 与 `source_dir` 一起给验收脚本做**双重隔离自证**：刷新会真删旧快照的
+   * 源文件**与入库行**（ADR-0028），源目录隔离但库连着生产，同样会删生产库的行。
+   */
+  db_path?: string | null;
 }
 
 /**

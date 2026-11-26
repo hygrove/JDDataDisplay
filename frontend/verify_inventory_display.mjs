@@ -12,6 +12,8 @@ import {
   invThumbChain,
   invThumbSrcSet,
   orEmpty,
+  refreshSummary,
+  refreshVerifyWarning,
   sellableDaysText,
   shelfText,
 } from "./src/modules/inventory.ts";
@@ -102,6 +104,48 @@ eq(
 );
 eq(gapFlagTitle("", 83.6, 1, 14), undefined, "无档位不渲染悬浮说明");
 eq(gapFlagTitle(null, null, null, null), undefined, "缺参数不渲染悬浮说明");
+
+// 刷新结果「删除概要」判定（ADR-0028）：
+// deleted_* = 实际删除量（dry-run 恒 0）；dropped_* = 计划清理量（两种模式同口径）。
+const rBase = {
+  ok: true, reason: "已更新 3 个文件 · 915 行", changed: true, files: 3, rows: 915,
+  changed_files: 3, shop_rows: {},
+  retention_mode: "on", retention_kept: 1, retention_dropped: 1,
+  retention_deleted_files: 0, retention_deleted_rows: 0, retention_dropped_rows: 915,
+  retention_verify_ok: true, retention_verify_problems: [],
+  thumbs: 0, duration_seconds: 1, steps: [], error: "",
+};
+eq(
+  refreshSummary({ ...rBase, retention_deleted_files: 3, retention_deleted_rows: 915 }),
+  "已清理 3 份旧快照 · 915 行",
+  "真删了 → 说删了多少（文件数 + 行数）",
+);
+eq(
+  refreshSummary(rBase),
+  "1 份旧快照待清理 · 915 行",
+  "只出清单 → 说将删多少（带计划行数）",
+);
+eq(
+  refreshSummary({ ...rBase, retention_dropped_rows: 0 }),
+  "1 份旧快照待清理",
+  "计划行数为 0 时不显示行数",
+);
+eq(
+  refreshSummary({ ...rBase, retention_dropped: 0, retention_dropped_rows: 0 }),
+  "",
+  "无任何删除动作 → 空串（调用方回落到 reason）",
+);
+eq(
+  refreshVerifyWarning({ ...rBase, retention_verify_ok: false, retention_verify_problems: ["a", "b"] }),
+  "删除后核对未通过（2 项），请检查库存数据",
+  "核对未通过 → 给出问题条数",
+);
+eq(refreshVerifyWarning(rBase), "", "核对通过 → 无提示");
+eq(
+  refreshVerifyWarning({ ...rBase, retention_verify_ok: undefined }),
+  "",
+  "旧响应无该字段 → 无提示（向后兼容）",
+);
 
 console.log(`\n通过 ${pass} / 失败 ${fail}`);
 if (fail > 0) process.exit(1);

@@ -486,6 +486,30 @@ def _stale_pairs(conn, decision: Decision) -> list[tuple[str, str]]:
     return pairs
 
 
+def _planned_rows(conn, pairs: list[tuple[str, str]]) -> tuple[int, int]:
+    """统计「待删」的入库行数（inventory_daily / inventory_city_slow）。
+
+    ⚠️ 只在**删除之前**调用才有「计划量」意义；删完再查就是 0。
+
+    Args:
+        conn: SQLite 连接（须由 `db.get_conn()` 打开，行工厂为 Row）。
+        pairs: 待删的 (shop, date) 列表。
+
+    Returns:
+        tuple[int, int]: (inventory_daily 行数, inventory_city_slow 行数)。
+    """
+    if not pairs:
+        return 0, 0
+    # where 子句是按 pairs 个数拼出的**常量模板**，不含任何外部输入；值全部走占位符绑定。
+    where = " OR ".join(["(shop=? AND date=?)"] * len(pairs))
+    flat = [v for p in pairs for v in p]
+    n_daily = conn.execute(
+        f"SELECT COUNT(*) AS c FROM inventory_daily WHERE {where}", flat).fetchone()["c"]
+    n_slow = conn.execute(
+        f"SELECT COUNT(*) AS c FROM inventory_city_slow WHERE {where}", flat).fetchone()["c"]
+    return n_daily, n_slow
+
+
 def _delete_db_rows(conn, pairs: list[tuple[str, str]]) -> tuple[int, int]:
     """删除给定 (shop, date) 的入库行。
 
@@ -572,6 +596,11 @@ def execute(decision: Decision, dry_run: bool) -> dict[str, object]:
         "deleted_files": 0,
         "deleted_rows_daily": 0,
         "deleted_rows_slow": 0,
+        # 计划量（删除**前**的行数）：与 deleted_rows_* 分开记账 ——
+        # deleted_rows_* 在 on 模式下是「实际已删」、在 dry-run 下是「将要删」，
+        # planned_rows_* 则两种模式都是「将要删」，让两者始终可比。
+        "planned_rows_daily": 0,
+        "planned_rows_slow": 0,
         "deleted_hashes": 0,
         "manifest": [],
         "failed": [],
@@ -588,21 +617,18 @@ def execute(decision: Decision, dry_run: bool) -> dict[str, object]:
         hash_rows = [n for (n,) in conn.execute("SELECT rel_path FROM inventory_processed_file")]
         stale_hashes = [n for n in hash_rows if n not in keep_names]
 
+        n_daily, n_slow = _planned_rows(conn, pairs)
         if dry_run:
-            n_daily = conn.execute(
-                "SELECT COUNT(*) AS c FROM inventory_daily WHERE "
-                + " OR ".join(["(shop=? AND date=?)"] * len(pairs)),
-                [v for p in pairs for v in p],
-            ).fetchone()["c"] if pairs else 0
-            n_slow = conn.execute(
-                "SELECT COUNT(*) AS c FROM inventory_city_slow WHERE "
-                + " OR ".join(["(shop=? AND date=?)"] * len(pairs)),
-                [v for p in pairs for v in p],
-            ).fetchone()["c"] if pairs else 0
             stats.update(deleted_rows_daily=n_daily, deleted_rows_slow=n_slow,
+                         planned_rows_daily=n_daily, planned_rows_slow=n_slow,
                          deleted_hashes=len(stale_hashes),
                          manifest=_build_manifest(drop, dry_run=True))
             return stats
+
+        # ④-0 记下「计划清理多少行」（删前计数）：与 dry-run 分支同一口径。
+        #    ⚠️ 必须在这一步之前查——删完再查就是 0。
+        stats["planned_rows_daily"] = n_daily
+        stats["planned_rows_slow"] = n_slow
 
         # ④-1 哈希记录先删（门控开关）
         if stale_hashes:

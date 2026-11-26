@@ -317,17 +317,25 @@ export async function postRefresh(): Promise<BatchStatus> {
  * 本接口只跑库存链路那四步，耗时秒级，**不碰单品数据**。
  * 同步执行——调用方需自己处理等待期（按钮禁用 + 状态提示）。
  *
+ * @param apply - 是否请求**真删**旧快照（true → 后端第 4 步可真删；false → 恒
+ *   dry-run 只出清单）。⚠️ 默认 **false**：不可逆授权不该藏在默认值里，调用方必须
+ *   显式传 true 才生效（ADR-0028）。后端还有第二道闸门：环境变量
+ *   `JD_INVENTORY_RETENTION` 不是 dry-run/on 时（如 off 或拼错），整个淘汰步骤跳过。
  * @returns {Promise<InventoryRefreshResult>} 刷新结果（是否更新 / 行数 / 耗时 / 逐步骤明细）。
  * @throws {Error} 接口非 2xx。**503** 表示已有刷新在执行中（重复点击）；
  *      摄入失败时后端返回 HTTP 200 + `ok:false` + `error`，由调用方判断。
  * @example
  * ```ts
- * const r = await postInventoryRefresh();
+ * const r = await postInventoryRefresh(true);
  * if (!r.ok) showError(r.error);
  * ```
  */
-export async function postInventoryRefresh(): Promise<InventoryRefreshResult> {
-  const res = await fetch(`${BASE}/inventory/refresh`, { method: "POST" });
+export async function postInventoryRefresh(
+  apply: boolean = false,
+): Promise<InventoryRefreshResult> {
+  const res = await fetch(`${BASE}/inventory/refresh?apply=${apply}`, {
+    method: "POST",
+  });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return (await res.json()) as InventoryRefreshResult;
 }

@@ -6,12 +6,22 @@
 //   2. `npm install --no-save playwright`（用系统 Edge channel，无需下载浏览器）；
 //   3. `node verify_inventory_refresh.mjs`
 //
+// ⚠️⚠️ **2026-11-26 起（ADR-0028）刷新按钮会「真删」旧快照**（源文件 + 入库行，
+// 不可逆、不进回收站）。因此隔离必须**同时**覆盖四处，缺一即可能删生产数据：
+//   - `JD_DB_PATH`      隔离数据库
+//   - `JD_DATA_DIR`     隔离图片/缩略图产物
+//   - `JD_INVENTORY_DIR` 隔离**库存源目录**（⛔ 漏这一项 = 删除生产快照文件）
+//   - `JD_INV_PIC_DIR`  隔离库存 SKU 图目录
+// 脚本内置「源目录不是生产路径」的前置断言：拿不到 `source_dir` 或指向生产目录
+// ⇒ 立即中止，⛔ 不点按钮。
+//
 // 为什么必须真浏览器（ai-rules §3）：grep dist 只证明构建通过，不证明浏览器生效。
 // 本脚本断言的是「DOM 里真的有按钮 + 点了真的会发请求 + 状态胶囊真的会变 +
 // 数据真的被重拉」，这四件事任何静态检查都证明不了。
 //
 // 截图输出到 .scratch/inventory-refresh/。
 import { chromium } from "playwright";
+import { existsSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -40,6 +50,51 @@ await page.goto(`${BASE}/inventory`, { waitUntil: "networkidle" });
 await page.waitForSelector('[data-testid="inv-refresh-btn"]', { timeout: 20000 });
 await page.waitForSelector('[data-testid="inv-table-meta"]', { timeout: 20000 });
 ok("库存页加载完成，刷新按钮已渲染");
+
+// 1a. 隔离前置断言（必须在点按钮**之前**）：刷新按钮现在会真删旧快照的
+//     **源文件与入库行**，连到生产实例就会删生产数据 ⇒ 源目录与库路径
+//     都不是生产路径才继续。
+const diag = await page.evaluate(async () => {
+  const r = await fetch("/api/inventory/meta");
+  if (!r.ok) return null;
+  const j = await r.json();
+  return { source_dir: j.source_dir ?? null, db_path: j.db_path ?? null, dates: j.dates ?? [] };
+});
+console.log(`  后端库存源目录：${diag?.source_dir}`);
+console.log(`  后端库路径    ：${diag?.db_path}`);
+const PROD_SRC = /ResourceData[\\/]库存数据表/;
+const PROD_DB = /backend[\\/]app[\\/]data[\\/]app\.db/;
+if (diag?.source_dir && !PROD_SRC.test(diag.source_dir)) {
+  ok(`隔离前置通过：源目录不是生产路径（${diag.source_dir}）`);
+} else {
+  bad("后端指向生产库存源目录 —— 点按钮会真删生产快照，中止", String(diag?.source_dir));
+  await browser.close();
+  process.exit(1);
+}
+if (diag?.db_path && !PROD_DB.test(diag.db_path)) {
+  ok(`隔离前置通过：库不是生产库（${diag.db_path}）`);
+} else {
+  bad("后端指向生产库 —— 点按钮会真删生产库存行，中止", String(diag?.db_path));
+  await browser.close();
+  process.exit(1);
+}
+
+// 1a-2. 记录删除前的库内日期与生产源目录文件清单（用于事后断言「真删了」且
+//       「没碰生产」）
+const datesBefore = diag?.dates ?? [];
+const PROD_SRC_DIR = join(ROOT, "..", "ResourceData", "库存数据表");
+const prodFilesBefore = existsSync(PROD_SRC_DIR) ? readdirSync(PROD_SRC_DIR).sort() : null;
+console.log(`  库内日期（刷新前）：${JSON.stringify(datesBefore)}`);
+// 前提断言：刷新前库里必须**不止一天**，否则「旧日期已消失」这条断言会假绿
+// （本来就只有一天，删不删都一样）。
+if (datesBefore.length > 1) {
+  ok(`刷新前库内有 ${datesBefore.length} 天数据（旧数据在库，符合真删前提）`);
+} else {
+  bad(`刷新前库内只有 ${datesBefore.length} 天，真删断言会假绿 —— 隔离环境没造够数据`, JSON.stringify(datesBefore));
+  await browser.close();
+  process.exit(1);
+}
+if (prodFilesBefore) console.log(`  生产源目录文件数：${prodFilesBefore.length}`);
 
 // 1b. 按钮在**标题栏右侧**（方案 A）：与页面标题同层，而不是工具栏里
 const placement = await page.evaluate(() => {
@@ -137,6 +192,45 @@ if (refreshCalls.length === 1 && refreshCalls[0].method === "POST" && refreshCal
   ok(`确实发出 POST /api/inventory/refresh 并收到 200`);
 } else {
   bad("刷新请求未发出或状态异常", JSON.stringify(refreshCalls));
+}
+
+// 5b. 断言请求**带了 apply=true**（ADR-0028：按钮的语义是「读最新 + 清旧快照」，
+//     不可逆授权由这个显式参数承载）
+if (refreshCalls[0]?.url?.includes("apply=true")) {
+  ok("刷新请求携带 apply=true（真删旧快照）");
+} else {
+  bad("刷新请求缺少 apply=true", refreshCalls[0]?.url);
+}
+
+// 5c. 断言状态胶囊显示了**删除概要**（用户要看得见删了多少）
+if (pillText.includes("已清理") && pillText.includes("份旧快照")) {
+  ok(`胶囊显示删除概要：${pillText}`);
+} else {
+  bad("胶囊未显示删除概要", pillText);
+}
+
+// 5d. 断言旧快照真被删了：库内只剩最新一天（查询口径 = 按 shop,date 去重）
+const datesAfter = await page.evaluate(async () => {
+  const r = await fetch("/api/inventory/meta");
+  if (!r.ok) return null;
+  const j = await r.json();
+  return j.dates ?? [];
+});
+console.log(`  库内日期（刷新后）：${JSON.stringify(datesAfter)}`);
+if (Array.isArray(datesAfter) && datesAfter.length === 1) {
+  ok(`旧日期已从库中消失，只剩 ${datesAfter[0]}`);
+} else {
+  bad("旧日期仍在库中（真删未生效）", JSON.stringify(datesAfter));
+}
+
+// 5e. 断言**生产源目录**一个文件都没少（隔离没做对就会在这里暴露）
+if (prodFilesBefore) {
+  const prodFilesAfter = readdirSync(PROD_SRC_DIR).sort();
+  if (JSON.stringify(prodFilesBefore) === JSON.stringify(prodFilesAfter)) {
+    ok(`生产源目录未被触碰（${prodFilesAfter.length} 个文件原样在位）`);
+  } else {
+    bad("生产源目录文件发生变化 —— 隔离失效！", JSON.stringify(prodFilesAfter));
+  }
 }
 
 // 6. 断言数据被重拉：总条数应仍等于库里的条数（刷新不改数据量，但必须重新取过）

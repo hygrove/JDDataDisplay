@@ -26,6 +26,7 @@ import type {
   InventoryPagedRows,
   InventorySlowCity,
 } from "../types";
+import { refreshSummary, refreshVerifyWarning } from "../modules/inventory";
 import AlertCityStrip from "../components/inventory/AlertCityStrip.vue";
 import InventoryDistCards from "../components/inventory/InventoryDistCards.vue";
 import InventoryMetricPanel from "../components/inventory/InventoryMetricPanel.vue";
@@ -434,6 +435,8 @@ function onFilterShop(s: string): void {
 const refreshState = ref<"idle" | "running" | "done" | "error">("idle");
 /** 刷新结果提示文案（胶囊内容）。 */
 const refreshMsg = ref("");
+/** 刷新结果的完整说明（悬停提示）；胶囊有宽度上限，完整信息放这里。 */
+const refreshTitle = ref("");
 /** 上次刷新的时间戳（按钮左侧展示）；null = 还没在本会话刷新过。 */
 const lastRefreshAt = ref<string | null>(null);
 /** 补货工作台的组件引用：刷新成功后要让它重拉（它自己管 load()，父级只能通过 ref 调）。 */
@@ -457,8 +460,11 @@ async function refreshInventory(): Promise<void> {
   if (refreshState.value === "running") return;
   refreshState.value = "running";
   refreshMsg.value = "正在读取最新库存源表…";
+  refreshTitle.value = "";
   try {
-    const r = await postInventoryRefresh();
+    // ⚠️ 显式传 true：这个按钮的语义是「读最新数据 + 清掉过期快照」。
+    //    不可逆授权不藏在默认值里（api.ts 的默认是 false）。
+    const r = await postInventoryRefresh(true);
     if (!r.ok) {
       // 后端摄入失败：HTTP 200 但 ok=false。数据没更新，此时**不要**重拉页面
       // （重拉只会把同一份旧数据再渲染一遍，让人误以为"刷新了但没变"）。
@@ -471,8 +477,14 @@ async function refreshInventory(): Promise<void> {
     await loadData();
     // 补货工作台：它自己管 load()，父级通过 ref 触发重拉
     void restockRef.value?.reload?.();
-    refreshState.value = "done";
-    refreshMsg.value = r.reason;
+    // 胶囊优先显示删除概要（用户要知道旧快照真被清掉了多少）；
+    // 完整 reason 放 title —— 胶囊有 420px 上限，直接拼会被截断。
+    const summary = refreshSummary(r);
+    const warn = refreshVerifyWarning(r);
+    // ⚠️ 核对未通过 = 删除后状态与预期不一致 ⇒ 走 error 态，别让用户以为一切正常。
+    refreshState.value = warn ? "error" : "done";
+    refreshMsg.value = warn || summary || r.reason;
+    refreshTitle.value = [r.reason, summary, warn].filter(Boolean).join(" ｜ ");
     lastRefreshAt.value = new Date().toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit",
@@ -482,6 +494,7 @@ async function refreshInventory(): Promise<void> {
     // 网络异常 / 503（并发刷新）/ 服务未重启（端点 404）
     refreshState.value = "error";
     refreshMsg.value = String(e);
+    refreshTitle.value = String(e);
   }
 }
 
@@ -545,7 +558,13 @@ onMounted(async () => {
           <span>{{ refreshBtnText }}</span>
         </button>
         <!-- 结果胶囊：成功/失败各一种配色，运行中显示进度文案 -->
-        <span v-if="refreshState !== 'idle'" class="inv-refresh-pill" :class="refreshPillClass" data-testid="inv-refresh-pill">
+        <span
+          v-if="refreshState !== 'idle'"
+          class="inv-refresh-pill"
+          :class="refreshPillClass"
+          :title="refreshTitle"
+          data-testid="inv-refresh-pill"
+        >
           {{ refreshMsg }}
         </span>
       </div>

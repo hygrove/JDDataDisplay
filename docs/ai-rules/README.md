@@ -198,7 +198,8 @@
 - `backend/tests/test_alert_rules.py`：预警三档 / 可信销速三级估计 / 补货量。
 - `backend/tests/test_erp_map.py`：ERP 映射。
 - `backend/tests/test_inventory_api.py`：库存 API。**⚠️ 需真实 DB**，空库时大面积失败（`no such table: inventory_daily`）——那**不是**回归，是缺数据；跑前设 `JD_DB_PATH` 指向有数据的库。
-- 跑法（**必须在 `backend/` 目录下**）：`python -m unittest discover -s tests -v`（或指定单模块 `python -m unittest tests.test_alert_rules -v`）。⚠️ 2026-11-08 实测：从仓库根跑 `python -m unittest backend.tests.test_alert_rules` 会报 `ModuleNotFoundError: No module named 'jobs'`——测试模块内是 `from jobs.xxx import ...`，只有把 `backend/` 作为包根才解析得到；从 `backend/` 目录全量 discover 共 **172 个用例全绿**（早期文档记的 137 是只跑部分模块时的数字，已作废）。
+- `backend/tests/test_inventory_refresh.py`：库存刷新端点的**真删开关**（ADR-0028）——`?apply=true` 真删旧快照（源文件 + 入库行）、不带 apply 恒 dry-run、**双闸门**（env=on 但没带 apply 仍不删；env=off 即使带 apply 也不删）、响应带删除概要。⛔ 它会**真删文件**：fixture 全程在临时源目录 + 临时库上跑（monkeypatch `jobdb.DB_PATH` / `config.INVENTORY_SOURCE_DIR` / 图片目录），⛔ 不碰生产。
+- 跑法（**必须在 `backend/` 目录下**）：`python -m unittest discover -s tests -v`（或指定单模块 `python -m unittest tests.test_alert_rules -v`）。⚠️ 2026-11-08 实测：从仓库根跑 `python -m unittest backend.tests.test_alert_rules` 会报 `ModuleNotFoundError: No module named 'jobs'`——测试模块内是 `from jobs.xxx import ...`，只有把 `backend/` 作为包根才解析得到；从 `backend/` 目录全量 discover 共 **178 个用例全绿**（早期文档记的 137 是只跑部分模块时的数字，已作废）。
 
 ### 后端 · ops-daily 独立断言（⛔ 不用 pytest，独立 `__main__` 入口）
 - `python -m backend.jobs.verify_ops_daily`（**48 断言**，临时库）：表结构 / 指标字典 / 1564 行导入 / NULL 与 0 / 8-9 月源真值重算 / 10 月假零 / 幂等 / 增删改查与人工保护 / 删除墓碑 / 受保护表指纹与回滚 / 畸形源文件。样本行按数值定位（`ABS(...)<1e-6`）或 `WHERE date=... LIMIT 1` 动态取，⛔ 不硬编码店铺名。
@@ -220,7 +221,7 @@
 
 ### 前端 · 真浏览器视觉回归（⛔ 未并入 `npm run verify`）
 - `verify_visual_font.mjs`：字号缩放全链路 + localStorage 持久化。需 `npm run dev` 在 5173 跑 + `npm install --no-save playwright`（系统 Edge channel），再 `node verify_visual_font.mjs`；截图落 `.scratch/font-scale/`。
-- `verify_inventory_refresh.mjs`：库存页「手动刷新」按钮的端到端回归（按钮位置 / 配色 / 禁用与旋转 / 状态胶囊 / 真的发出 POST 且 200 / 数据重拉 / 补货 Tab 同效）。需**独立测试后端在 8013** + `npm install --no-save playwright`（系统 Edge channel）+ `JD_DB_PATH` / `JD_DATA_DIR` 指向临时目录隔离写库与缩略图；淘汰步骤默认 `dry-run`。⛔ 它会真触发摄入，⛔ 不可对生产库跑。脚本自身头部有运行前提说明，未接入 `npm run verify` 是因为需要额外依赖与独立端口。
+- `verify_inventory_refresh.mjs`：库存页「手动刷新」按钮的端到端回归（**22 项**：隔离双前置 / **刷新前库内 >1 天（防假绿）** / 按钮位置 / 配色 / 禁用与旋转 / 状态胶囊 / 真的发出 POST 且 200 / **请求带 apply=true** / **胶囊显示删除概要** / **旧日期已从库中消失** / **生产源目录未被触碰** / 数据重拉 / 补货 Tab 同效）。需**独立测试后端在 8013** + `npm install --no-save playwright`（系统 Edge channel）+ `JD_DB_PATH` / `JD_DATA_DIR` 指向临时目录隔离写库与缩略图。⛔ **2026-11-26 起（ADR-0028）刷新按钮固定带 `apply=true`，点一下会真删旧快照源文件与入库行** ⇒ 隔离必须**同时**覆盖 `JD_INVENTORY_DIR`（源目录）与 `JD_DB_PATH`（库），缺一即可能删生产数据；脚本已内置「源目录 + 库路径都不是生产路径」的双前置断言（拿不到即中止，不点按钮）。⛔ 它会真触发摄入，⛔ 不可对生产库跑。脚本自身头部有运行前提说明，未接入 `npm run verify` 是因为需要额外依赖与独立端口。
 
 ### 已删除（勿引用）
 - `verify_all.py`、`verify_promo_*`：`78eb10f` 删除。
