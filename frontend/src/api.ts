@@ -907,6 +907,54 @@ export function fetchOpsDailyData(q: OpsQuery, signal?: AbortSignal): Promise<Op
   return get<OpsDailyData>(`/ops-daily/data?${params}`, signal);
 }
 
+/** 运营数据导出结果：xlsx 内容 + 后端回显的导出规模。 */
+export interface OpsExportFile {
+  blob: Blob;
+  /** 导出行数（后端筛选全量，不受分页影响）。 */
+  rows: number;
+  /** 导出指标列数（不含日期 / 店铺 / 类型三列）。 */
+  columns: number;
+}
+
+/**
+ * 导出运营数据为与页面指标矩阵同构的 xlsx（/api/ops-daily/export）。
+ *
+ * @remarks
+ * 服务端 openpyxl 生成（ADR-0029）：双层分组表头 + 单位 + 千分位数字格式，
+ * 与页面表格同一份列序。`layout` 是 `visibleGroups` 的序列化结果
+ * （见 `buildOpsExportLayout`）；返回 Blob 由调用方 `<a download>` 触发下载。
+ *
+ * @param q - 日期闭区间、分组布局 JSON、可选店铺 / 类型筛选。
+ * @returns xlsx Blob 与后端回显的行数 / 列数。
+ * @throws {Error} 非 2xx（400 日期或 layout 非法 / 503 表不可用）。
+ * @example
+ * ```ts
+ * const file = await exportOpsDailyXlsx({
+ *   from: "2026-10-01", to: "2026-10-31",
+ *   layout: buildOpsExportLayout(visibleGroups.value),
+ * });
+ * file.blob; file.rows; file.columns;
+ * ```
+ */
+export async function exportOpsDailyXlsx(q: {
+  from: string;
+  to: string;
+  layout: string;
+  shop?: string;
+  shop_type?: string;
+}): Promise<OpsExportFile> {
+  const params = new URLSearchParams({ from: q.from, to: q.to, layout: q.layout });
+  if (q.shop) params.set("shop", q.shop);
+  if (q.shop_type) params.set("shop_type", q.shop_type);
+  const res = await fetch(`${BASE}/ops-daily/export?${params.toString()}`);
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return {
+    blob: await res.blob(),
+    rows: Number(res.headers.get("X-Export-Rows") ?? 0),
+    columns: Number(res.headers.get("X-Export-Columns") ?? 0),
+  };
+}
+
 // ============================================================
 // 运营数据写操作（ADR-0022）：一次密码 + 原子列增删改 + 变更号轮询
 // ============================================================

@@ -3,7 +3,7 @@
 // C 月度销售额趋势（按店铺类型拆解 + 月份之间环比徽章）。
 // ⚠️ 表头是双层：第一行六组业务域组名（colspan），第二行指标名；派生公式走中文 title 悬停（D7）。
 //    组内列序由 METRIC_GROUPS 配置决定，orderMetricsForDisplay 仍作成员来源（分母锚点），
-//    DB sort_order 仍是存储序 SSOT。表头 / 数据行 / CSV 共用 groupedCells 的同一份列序。
+//    DB sort_order 仍是存储序 SSOT。表头 / 数据行 / 导出共用 groupedCells 的同一份列序。
 //
 // 三重隔离：独立路由 /ops-daily，不注册 modules/index.ts、不进 manifest v-for、
 // 不落入 /module/:moduleId ⇒ 单品明细与库存页 0 改动。
@@ -11,33 +11,35 @@
 //
 // 性能（SPEC §4.1）：服务端每页 50 行锁死 DOM 量；rows / summary 用 shallowRef
 // 避免大数组深层 Proxy；v-memo 缓存行渲染；筛选防抖 + AbortController 取消在途请求；
-// 导出按 500 行/批、并发 4 拉取，不经 DOM，用 Array.join 拼 CSV。
+// 导出由后端一次生成 xlsx（ADR-0029），前端只负责下载。
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useUiStore } from "../stores/ui";
 import { AppDateRangePicker, AppSelect } from "../components/ui";
 import OpsDailyEditor from "../components/OpsDailyEditor.vue";
 import OpsQuickRanges from "../components/OpsQuickRanges.vue";
-import { fetchOpsDailyData, fetchOpsDailyMeta, fetchOpsDailyRevision } from "../api";
 import {
-  EXPORT_BATCH,
-  EXPORT_CONCURRENCY,
+  fetchOpsDailyData,
+  fetchOpsDailyMeta,
+  fetchOpsDailyRevision,
+  exportOpsDailyXlsx,
+} from "../api";
+import {
   FILTER_DEBOUNCE_MS,
   KPI_CARDS,
   OPS_POLL_MS,
   PAGE_SIZE,
   MONTHLY_CHART,
   buildMonthlyChart,
+  buildOpsExportLayout,
   buildShopSelectOptions,
-  buildOpsCsv,
   classifyOpsError,
   defaultMonthRange,
   defaultSelectedKeys,
-  exportPages,
   flattenGroupedMetrics,
   groupMetricsForDisplay,
   metricTitle,
+  opsExportFilename,
   orderMetricsForDisplay,
-  resolveDefaultShop,
   shouldReloadForRevision,
   shopTypeLabel,
   dayCountOf,
@@ -94,18 +96,22 @@ const shopType = ref("");
 const selectedKeys = ref<string[]>([]);
 
 /**
- * D13：用户是否**显式改过**日期区间 / 店铺。
+ * D13：用户是否**显式改过**日期区间。
  *
  * @remarks
  * 默认值只在「用户从未主动设过」时生效（SPEC §17.4）：用户在**本页会话内**
- * 手选过区间 / 店铺后，`/meta` 重新加载（重试）不该把他拽回默认值。
+ * 手选过区间后，`/meta` 重新加载（重试）不该把他拽回默认值。
  * 先例：`SpuAnalysisView.vue` 的 `rangeSet`。
  *
  * ⚠️ 这是**页面内存态**（`ref`），⛔ 不写 `localStorage` ⇒ **重进页面 = 新会话**，
  * 默认值重新生效是符合预期的，不是 bug。
+ *
+ * 店铺侧**没有**对应的 `shopTouched`：D13① 曾默认预选「钻芯旗舰店」，需要它来
+ * 防止重取 meta 时覆盖用户手选；2026-11-24 D13② 把默认改回「全部店铺」= `shop`
+ * 的初始值 `""`，不再存在「默认值会覆盖用户选择」这回事 ⇒ 状态位随之删除，
+ * ⛔ 不留永远为 false 的死状态。
  */
 const rangeSet = ref(false);
-const shopTouched = ref(false);
 
 /**
  * 日期区间控件的 v-model 桥接（D7）：EP 用 `[from, to]` 数组，
@@ -171,8 +177,6 @@ function onMainScroll(): void {
 }
 const formulaOpen = ref(false);
 const exporting = ref(false);
-const exportDoneBatches = ref(0);
-const exportTotalBatches = ref(0);
 const exportNote = ref("");
 
 /** ===== 编辑与多端同步（ADR-0022） =====
@@ -240,7 +244,7 @@ const orderedSelected = computed<OpsMetric[]>(() => {
 
 /**
  * 表头分组投影（2026-11-09 拍板：六组业务域 + 闭合框线）。
- * ⚠️ 表头、tbody 数据行与 CSV 导出**共用同一份列序**，否则组名行的 colspan
+ * ⚠️ 表头、tbody 数据行与导出 layout**共用同一份列序**，否则组名行的 colspan
  * 会与数据列错位（SPEC F-05 的分组版）。
  */
 const visibleGroups = computed<OpsMetricGroupView[]>(() =>
@@ -248,7 +252,7 @@ const visibleGroups = computed<OpsMetricGroupView[]>(() =>
 );
 /** 逐列摊平：thead 第二行与 tbody 共用，组首尾判定已在纯函数层，模板零判定。 */
 const groupedCells = computed(() => visibleGroups.value.flatMap((g) => g.cells));
-/** 扁平列数组：导出按钮的禁用判定与 buildOpsCsv() 仍消费它。 */
+/** 扁平列数组：空态判定、导出按钮禁用判定仍消费它。 */
 const visibleMetrics = computed<OpsMetric[]>(() => flattenGroupedMetrics(visibleGroups.value));
 
 const derivedAll = computed(() => (meta.value?.metrics ?? []).filter((m) => m.kind === "derived"));
@@ -316,7 +320,12 @@ function applyError(e: unknown): void {
 }
 
 /**
- * 拉取字典并初始化默认区间 / 默认店铺 / 默认勾选列。
+ * 拉取字典并初始化默认区间 / 默认勾选列。
+ *
+ * @remarks
+ * 默认**店铺**是「全部店铺」：`shop` 的初始值 `""` 就是本页「不按店铺过滤」的约定值
+ * （D13②，2026-11-24 用户拍板撤销 D13① 的「预选钻芯旗舰店」）。因此本函数
+ * ⛔ 不再碰 `shop`——重取 meta（网络重试）也就不会覆盖用户手选的店铺。
  */
 async function loadMeta(): Promise<boolean> {
   try {
@@ -326,11 +335,7 @@ async function loadMeta(): Promise<boolean> {
       // D7：默认全选 24 列，首屏即可看到全部指标与派生重算值。
       selectedKeys.value = defaultSelectedKeys(m.metrics);
     }
-    // D13：默认店铺 = 钻芯旗舰店。⛔ 存在性校验在纯函数里做，库里没有就降级「全部店铺」。
-    // 用户显式选过别的店时不再覆盖（与 rangeSet 同一套语义）。
-    if (!shopTouched.value) {
-      shop.value = resolveDefaultShop(m.shops);
-    }
+    // D13②：默认店铺 = 「全部店铺」= `shop` 初始值 ""，本函数不写 `shop`。
     // D13：默认区间 = 整月自然段（⛔ 不再是滚动 30 天）。
     // ⚠️ 用户在本页会话内手动改过区间后不再覆盖（`rangeSet` 是内存态，
     // ⛔ 不跨会话 ⇒ 重进页面仍会回到默认整月，那是预期行为）。
@@ -508,10 +513,15 @@ const shopSelectOptions = computed(() =>
   ),
 );
 
-/** AppSelect 的值类型比 `shop` 宽（number|string|undefined），统一收敛成 string。 */
+/**
+ * AppSelect 的值类型比 `shop` 宽（number|string|undefined），统一收敛成 string。
+ *
+ * @remarks
+ * 清空 / 选「全部店铺」都归一成 `""`：本页「不按店铺过滤」的约定值就是空串，
+ * `/data` 的 `shop` 参数为空即不过滤（D13② 起这也是首屏默认态）。
+ */
 function onShopChange(v: number | string | undefined): void {
   shop.value = v == null ? "" : String(v);
-  shopTouched.value = true;
   onFilterChange();
 }
 
@@ -552,61 +562,34 @@ function toggleKey(key: string): void {
 }
 
 /**
- * 导出 CSV：分批拉取全量行 → Array.join 拼串 → Blob（带 UTF-8 BOM）下载。
+ * 导出 Excel：后端一次生成与页面同构的 xlsx → Blob → `<a download>` 下载。
  *
  * @remarks
- * ⛔ 不用 `all=true` 单次拉全量 JSON：数据量增长后会同时打爆后端内存与浏览器主线程。
- * 分批 500 行、并发 4 路，单次响应恒定；导出期间禁用按钮防重复点击。
- * CSV 单元格走 formatCsvValue（纯数值、无千分位），表格走 formatValue（带千分位），
- * 两者数值语义一致；`--` 在两处都原样保留。
+ * 表头结构 / 列序 / 勾选列由 `buildOpsExportLayout(visibleGroups)` 下发给后端，
+ * 后端按 `ops_metric_dict` 补单位与公式（ADR-0029）。导出是**筛选区间全量**，
+ * 与当前页 / 每页行数无关。文件名与后端 `filename_for` 同一规则。
  */
-async function exportCsv(): Promise<void> {
-  if (exporting.value || !meta.value || !visibleMetrics.value.length) return;
+async function exportExcel(): Promise<void> {
+  if (exporting.value || !meta.value || !visibleGroups.value.length) return;
   exporting.value = true;
   exportNote.value = "";
-  exportDoneBatches.value = 0;
-  const cols = visibleMetrics.value;
   try {
-    const first = await fetchOpsDailyData({
-      ...baseQuery.value,
-      page: 1,
-      page_size: EXPORT_BATCH,
+    const file = await exportOpsDailyXlsx({
+      from: from.value,
+      to: to.value,
+      layout: buildOpsExportLayout(visibleGroups.value),
+      shop: shop.value || undefined,
+      shop_type: shopType.value || undefined,
     });
-    const pages = exportPages(first.total, EXPORT_BATCH);
-    const batches: OpsDailyRow[][] = new Array<OpsDailyRow[]>(pages.length);
-    batches[0] = first.rows;
-    exportDoneBatches.value = Math.min(1, pages.length);
-    exportTotalBatches.value = pages.length;
-
-    let cursor = 1;
-    async function worker(): Promise<void> {
-      while (cursor < pages.length) {
-        const i = cursor++;
-        const res = await fetchOpsDailyData({
-          ...baseQuery.value,
-          page: pages[i],
-          page_size: EXPORT_BATCH,
-        });
-        batches[i] = res.rows;
-        exportDoneBatches.value++;
-      }
-    }
-    const workers = Math.min(EXPORT_CONCURRENCY, Math.max(0, pages.length - 1));
-    await Promise.all(Array.from({ length: workers }, () => worker()));
-
-    const allRows = batches.flat();
-    const csv = buildOpsCsv(cols, allRows);
-    // BOM 放在这里而不是后端：中文 Excel 打开不带 BOM 的 UTF-8 CSV 会乱码。
-    const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(file.blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `店铺运营数据_${from.value}_${to.value}.csv`;
+    a.download = opsExportFilename(from.value, to.value);
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 0);
-    exportNote.value = `已导出 ${allRows.length} 行 / ${cols.length} 列`;
+    exportNote.value = `已导出 ${file.rows} 行 / ${file.columns} 列`;
   } catch (e) {
     exportNote.value = e instanceof Error ? `导出失败：${e.message}` : "导出失败";
   } finally {
@@ -726,12 +709,19 @@ onBeforeUnmount(() => {
         <label class="od-field">
           <span>店铺</span>
           <!-- D9：收敛层下拉（搜索 + 按类型分组 + 文字徽章 + 明显底色）。
-               映射缺失时由纯函数降级为扁平列表，不影响筛选功能。 -->
+               映射缺失时由纯函数降级为扁平列表，不影响筛选功能。
+               D13②：默认「全部店铺」= `shop` 空串。EP 默认把空串算**空值** ⇒ 只显
+               placeholder，用户会以为「还没选店铺」。这里用两个口把它补圆：
+               `:empty-values` 摘掉空串 ⇒ 稳态按正常已选项渲染 label「全部店铺」（实色，
+               与右侧原生「全部类型」观感一致）；`placeholder` 兜住选项列表还没到的瞬间。
+               ⛔ 不改 `shop` 的约定值（空串 = 不过滤是查询契约，见 queryString / SPEC §17.5）。 -->
           <AppSelect
             :model-value="shop"
             :options="shopSelectOptions"
             :width="190"
             filterable
+            placeholder="全部店铺"
+            :empty-values="[undefined, null]"
             no-match-text="没有匹配的店铺"
             data-testid="ops-shop-select"
             @update:model-value="onShopChange"
@@ -796,7 +786,7 @@ onBeforeUnmount(() => {
           <div>
             <div class="od-chart-title">月度销售额趋势 · 按店铺类型拆解</div>
             <div class="od-chart-sub">
-              纵轴为非零起点放大区间，已标注 · 按当前店铺筛选展示<strong>全部月份</strong>（不随日期区间收窄）；<strong>不受「类型」筛选影响</strong>（结构对比需保留两条线）
+               按当前店铺筛选展示<strong>全部月份</strong>（不随日期筛选变化）；<strong>不受「类型」筛选影响</strong>
             </div>
           </div>
           <div class="od-chart-asof">{{ chart.months.length }} 个月</div>
@@ -995,9 +985,9 @@ onBeforeUnmount(() => {
             type="button"
             :disabled="exporting || !visibleMetrics.length"
             data-testid="ops-export"
-            @click="exportCsv"
+            @click="exportExcel"
           >
-            {{ exporting ? `导出中 ${exportDoneBatches}/${exportTotalBatches}` : "导出 CSV" }}
+            {{ exporting ? "导出中…" : "导出 Excel" }}
           </button>
         </div>
       </section>
@@ -1020,7 +1010,7 @@ onBeforeUnmount(() => {
             <table class="od-table">
               <!-- 双层表头（2026-11-09 拍板：六组业务域 + 闭合框线）。
                    组名行用 colspan 横跨本组全部列；指标行与 tbody 共用 groupedCells
-                   ⇒ 表头、数据、CSV 三者列序恒一致。组首/组尾由纯函数给出
+                   ⇒ 表头、数据、导出三者列序恒一致。组首/组尾由纯函数给出
                    groupStart / groupEnd，⛔ 不用 :nth-child（勾选改变列数即错位）。 -->
               <thead>
                 <tr class="od-row-groups">

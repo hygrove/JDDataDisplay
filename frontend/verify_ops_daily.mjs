@@ -1,18 +1,16 @@
 // 验证店铺运营数据页的展示判定纯函数（frontend/src/modules/opsDaily.ts）。
 //
-// 判定与渲染分离（ai-rules §5）：表格 / KPI 卡共用展示格式化，CSV 导出共用数值基线，
-// 这里把行为锁死，避免「页面上正常、导出里把 null 写成 0.00」这类静默漂移。
-// D14：屏幕带千分位、CSV 保持纯数值（Excel 仍可求和），两者语义一致性由断言守住。
+// 判定与渲染分离（ai-rules §5）：表格 / KPI 卡共用展示格式化，导出 layout 与
+// 表头共用同一份分组投影，这里把行为锁死，避免「页面上正常、导出里列序错位」
+// 这类静默漂移。导出由后端 openpyxl 生成（ADR-0029），前端只下发 layout 与文件名。
 // 运行：npm run verify:ops
 import {
   EMPTY,
-  EXPORT_BATCH,
-  EXPORT_CONCURRENCY,
   KPI_CARDS,
   MONTHLY_CHART,
   PAGE_SIZE,
   buildMonthlyChart,
-  buildOpsCsv,
+  buildOpsExportLayout,
   classifyOpsError,
   classifyOpsWriteError,
   diffMetrics,
@@ -22,15 +20,12 @@ import {
   OPS_TOKEN_TTL_KEY,
   formatOpsTokenTtl,
   shouldReloadForRevision,
-  csvCell,
   shopTypeLabel,
-  DEFAULT_SHOP,
   defaultMonthRange,
   defaultSelectedKeys,
-  exportPages,
+  opsExportFilename,
   formatTrend,
   formatValue,
-  formatCsvValue,
   formatWan,
   groupThousands,
   groupFixed,
@@ -55,7 +50,6 @@ import {
   matchQuickRange,
   buildShopSelectOptions,
   queryString,
-  resolveDefaultShop,
   shouldCloseMetricPanel,
   spanMom,
   trendClass,
@@ -87,7 +81,7 @@ eq(formatValue(80, { unit: "人", precision: 0 }), "80", "计数零位小数");
 eq(formatValue(0.075, { unit: "%", precision: 2 }), "7.50%", "比率小数转百分比");
 eq(formatValue(0, { unit: "%", precision: 2 }), "0", "零比率仍显示 0");
 
-// ---- D14：千位分隔符（屏幕带分组、CSV 保持可计算纯数值） ----
+// ---- D14：屏幕千分位与「0 不写成 0.00」 ----
 eq(groupThousands("1234567"), "1,234,567", "整数千分位");
 eq(groupThousands("-1234"), "-1,234", "负数千分位保留负号");
 eq(groupThousands("80"), "80", "不足四位不分组");
@@ -97,13 +91,10 @@ eq(formatValue(40883, { unit: "人", precision: 0 }), "40,883", "计数类千分
 eq(formatValue(-1234567.891, { unit: "元", precision: 2 }), "-1,234,567.89", "负大额金额千分位");
 eq(formatValue(999.99, { unit: "元", precision: 2 }), "999.99", "不足千位不加逗号");
 eq(formatValue(12.345, { unit: "%", precision: 2 }), "1,234.50%", "超 1000% 的比率也分组");
-eq(formatCsvValue(326306.97, { unit: "元", precision: 2 }), "326306.97", "CSV 导出保持纯数值");
-eq(formatCsvValue(0.075, { unit: "%", precision: 2 }), "7.50%", "CSV 百分比基线不变");
-eq(
-  formatValue(326306.97, { unit: "元", precision: 2 }).replace(/,/g, ""),
-  formatCsvValue(326306.97, { unit: "元", precision: 2 }),
-  "展示去掉逗号后与导出逐字一致（数值语义等价）",
-);
+
+// ---- 导出：文件名与后端 filename_for 同规则 ----
+eq(opsExportFilename("2026-10-01", "2026-10-31"), "店铺运营数据_2026-10-01_2026-10-31.xlsx",
+  "导出文件名日期区间 + .xlsx");
 
 // ---- 查询串：from/to 必填，默认分页锁死 50 行 ----
 const qs = queryString({ from: "2026-08-01", to: "2026-10-31" });
@@ -115,43 +106,6 @@ eq(qs.includes(`page_size=${PAGE_SIZE}`), true, "查询串默认每页 50 行");
 eq(queryString({ from: "2026-08-01", to: "2026-08-31", shop: "示例店", shop_type: "pop", page: 3 })
   .includes(`shop=${encodeURIComponent("示例店")}`), true, "中文店铺名正确编码");
 eq(PAGE_SIZE, 50, "每页 50 行（性能契约 §4.1）");
-eq(EXPORT_BATCH, 500, "导出每批 500 行");
-eq(EXPORT_CONCURRENCY, 4, "导出并发上限 4");
-
-// ---- 分批：1564 行 = 4 批，单次响应恒定 ----
-eq(exportPages(1564), [1, 2, 3, 4], "1564 行分 4 批");
-eq(exportPages(0), [], "0 行不产生请求");
-eq(exportPages(500), [1], "恰好一批");
-eq(exportPages(501), [1, 2], "多 1 行即多一批");
-
-// ---- CSV：列序、-- 保留、转义 ----
-eq(csvCell("含,逗号"), '"含,逗号"', "逗号转义");
-eq(csvCell('含"引号'), '"含""引号"', "引号翻倍");
-eq(csvCell("普通"), "普通", "普通文本不包裹");
-const metric = (key, cn, unit = "元") => ({
-  metric_key: key, cn_name: cn, source_name: cn, kind: "atomic",
-  db_column: key, formula: "", unit, is_baseline: true, sort_order: 1, precision: 2,
-});
-const cols = [metric("sales_amount", "销售额"), metric("visitors", "访客数", "人")];
-const csvRows = [
-  { date: "2026-08-01", shop: "A店", shop_type: "pop", values: { sales_amount: 100, visitors: 0 } },
-  { date: "2026-08-02", shop: "B店", shop_type: "self", values: { sales_amount: null, visitors: 12 } },
-];
-const csv = buildOpsCsv(cols, csvRows);
-const lines = csv.split("\r\n");
-eq(lines.length, 3, "CSV 行数 = 表头 + 2 行");
-eq(lines[0], "日期,店铺,类型,销售额,访客数", "CSV 表头列序 = 勾选列序");
-eq(lines[1], "2026-08-01,A店,pop,100.00,0", "真实 0 导出为 0 不是 --");
-eq(lines[2].includes(`${EMPTY},12`), true, "缺失值导出 -- 原样保留");
-eq(buildOpsCsv(cols, []).split("\r\n").length, 1, "空数据只出表头");
-const bigCsv = buildOpsCsv(cols, [
-  { date: "2026-08-03", shop: "C店", shop_type: "pop", values: { sales_amount: 326306.97, visitors: 40883 } },
-]);
-eq(
-  bigCsv.split("\r\n")[1],
-  "2026-08-03,C店,pop,326306.97,40883.00",
-  "CSV 大数值不含千分位逗号（Excel 打开仍是可计算数值）",
-);
 
 // ---- D13：默认整月自然段（不是滚动 30 天） ----
 // 库里 max(date)=2026-10-31 ⇒ 默认落在 2026-10，给的是 10/01~10/31 而非 10/02~10/31
@@ -180,12 +134,14 @@ eq(previousMonthRange("2026-11-30", "2026-11-30"), { from: "2026-10-31", to: "20
 eq(previousMonthRange("2026-02-28", "2026-02-28"), { from: "2026-01-31", to: "2026-01-31" }, "平年 2/28 的上期是 1/31（都是月末，不多一天）");
 eq(previousMonthRange("2026-09-30", "2026-10-31"), { from: "2026-07-31", to: "2026-08-31" }, "月末起跨月区间：两端都按月末平移");
 
-// ---- D13：默认店铺存在性校验，缺失降级为「全部店铺」 ----
-eq(DEFAULT_SHOP, "钻芯旗舰店", "默认店铺常量");
-eq(resolveDefaultShop(["钻芯旗舰店", "京喜自营"]), "钻芯旗舰店", "默认店铺存在于库里时选中它");
-eq(resolveDefaultShop(["京喜自营"]), "", "默认店铺不在库里时降级为全部店铺");
-eq(resolveDefaultShop([]), "", "库里没有店铺时降级为全部店铺");
-eq(resolveDefaultShop(undefined), "", "meta 未就绪时降级为全部店铺");
+// ---- D13②（2026-11-24）：默认店铺 = 「全部店铺」，机制已从代码里整体删除 ----
+// D13① 曾在前端写死 `DEFAULT_SHOP = "钻芯旗舰店"` + `resolveDefaultShop()` 存在性校验，
+// 现在首屏不预选任何店：`shop` 的初始值 `""` 就是本页「不按店铺过滤」的约定值。
+// ⛔ 断言只锁**留下来的行为**，不锁已删除的符号（那只会逼人把死代码加回来）：
+//   · 下拉首项仍是「全部店铺」且 value 为空串（见下方 buildShopSelectOptions 段）
+//   · 空串在查询层**不下发** shop/shop_type ⇒ 后端走「全部」分支，首屏不会筛空
+eq(queryString({ from: "2026-08-01", to: "2026-10-31", shop: "" }).includes("shop="), false, "默认全部店铺：shop 空串不进查询串");
+eq(queryString({ from: "2026-08-01", to: "2026-10-31", shop_type: "" }).includes("shop_type="), false, "全部类型同理：空串不进查询串");
 
 // ---- 快捷区间（2026-11-23 方案 A）：锚定 data_through、含头含尾、选中态靠推导 ----
 const QR = quickRangeItems("2026-11-22");
@@ -291,6 +247,10 @@ eq(kpiTrendClass("avg_sales_per_day", 80, 100), "down", "日均销售额仍绿�
 eq(kpiTrendClass("sales_amount", 120, 100), "up", "原卡配色不变");
 
 // ---- 默认勾选 = 字典全选（2026-11-08 D7）----
+const metric = (key, cn, unit = "元") => ({
+  metric_key: key, cn_name: cn, source_name: cn, kind: "atomic",
+  db_column: key, formula: "", unit, is_baseline: true, sort_order: 1, precision: 2,
+});
 const fakeDict = [
   ...Array.from({ length: 19 }, (_, i) => metric(`a${i}`, `原子${i}`)),
   ...Array.from({ length: 5 }, (_, i) => ({
@@ -561,18 +521,21 @@ eq(flattenGroupedMetrics(subset).map((m) => m.metric_key),
   ["sales_amount", "roi", "product_experience_score"], "子集列序按组顺序展开");
 eq(groupMetricsForDisplay([]).length, 0, "空字典无分组，不渲染空 thead");
 
-// 表头 / 数据行 / CSV 必须同源：把分组摊平结果直接喂给 buildOpsCsv，
+// 表头 / 数据行 / 导出 layout 必须同源：layout 直接由分组投影序列化，
 // 锁死「按组重排不会让导出列序与屏幕错位」（code-review-zh Spec 轴收尾项）。
-const csvMetrics = flattenGroupedMetrics(grouped);
-const csvLinked = buildOpsCsv(csvMetrics, [
-  { date: "2026-10-02", shop: "示例店", shop_type: "pop", values: {} },
-]);
-const csvLines = csvLinked.split("\r\n");
-eq(csvLines[0].split(","), ["日期", "店铺", "类型", ...csvMetrics.map((m) => m.cn_name)],
-  "CSV 表头列序 = 分组摊平列序（表头/数据/导出同源）");
-eq(csvLines[1].split(",").length, csvMetrics.length + 3, "CSV 数据行列数与表头一致");
-eq(csvLines[1].split(",").slice(3).every((c) => c === EMPTY), true,
-  "缺值按 -- 输出，分组重排不影响 NULL/0 分离");
+const layout = JSON.parse(buildOpsExportLayout(grouped));
+eq(layout.map((g) => g.title), grouped.map((g) => g.title), "导出组序 = 表头组序");
+eq(layout.flatMap((g) => g.keys), flattenGroupedMetrics(grouped).map((m) => m.metric_key),
+  "导出列序 = 分组摊平列序（表头/数据/导出同源）");
+eq(layout.every((g) => g.keys.length > 0), true, "空组不下发（后端无需再过滤空组）");
+eq(layout.flatMap((g) => g.keys).length, 24, "默认全选导出 24 个指标列");
+eq(buildOpsExportLayout(subset), JSON.stringify([
+  { title: "店铺核心数据", keys: ["sales_amount"] },
+  { title: "京准通推广类", keys: ["roi"] },
+  { title: "动态评分类", keys: ["product_experience_score"] },
+]), "勾选子集的 layout 只含非空组与勾选列");
+eq(buildOpsExportLayout([]), "[]", "无可见列时 layout 为空数组（按钮已禁用，后端会 400）");
+eq(buildOpsExportLayout(grouped).length < 8000, true, "layout 长度在后端 8000 字符上限内");
 
 // ===== ADR-0022：原子列编辑 + 一次密码 + 多端同步（判定层） =====
 const dictSample = [

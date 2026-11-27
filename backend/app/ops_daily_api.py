@@ -15,8 +15,9 @@
 - 只读：不写 ``ops_*`` 表、不建表、不触发 ETL。⛔ 写端点一律走独立的
   ``ops_daily_write_api.py``（ADR-0022），本模块永远保持 GET + 只读；
   ``/data`` 额外下发 ``id`` 与 ``revision``，供写端点定位行与做乐观锁。
-- 本模块两个只读端点；导出**不另开端点**：``/data?all=true`` 用一次
-  独立请求取筛选**全量行**，前端按当前勾选列及顺序拼 CSV 并加 UTF-8 BOM。
+- 只读端点三个：``/meta`` / ``/data`` / ``/export``。导出由服务端 openpyxl
+  生成与页面指标矩阵同构的 xlsx（双层分组表头 + 单位 + 千分位数字格式，
+  ADR-0029）；``/data?all=true`` 仍保留为全量兜底能力。
 - ``/data`` 响应里的 ``monthly`` 数组是方案 C 月度趋势图的唯一数据源：按月份
   ``GROUP BY`` + 按 ``shop_type`` 拆分，**不新增第三个端点**、不受分页影响。
   只下发原子合计，环比百分比由前端纯函数现算，不落库、不预聚合。
@@ -27,8 +28,10 @@ import re
 import sqlite3
 from contextlib import closing
 from typing import Any, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from ..jobs import ops_daily
@@ -538,4 +541,125 @@ def get_data(
         monthly=monthly,
         data_through=through,
         revision=revision,
+    )
+
+
+@router.get(
+    "/export",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {}
+            },
+            "description": "与页面指标矩阵同构的 xlsx（双层分组表头 + 单位 + 千分位）",
+        }
+    },
+)
+def export_xlsx(
+    start: str = Query(..., alias="from"),
+    end: str = Query(..., alias="to"),
+    layout: str = Query(
+        ...,
+        description=(
+            '分组布局 JSON：[{"title": "店铺核心数据", "keys": ["sales_amount", ...]}]；'
+            "顺序即页面列序，由前端 visibleGroups 序列化"
+        ),
+    ),
+    shop: Optional[str] = Query(None),
+    shop_type: Optional[str] = Query(None),
+) -> Response:
+    """导出当前筛选全量行为与页面同构的 xlsx（只读、免口令）。
+
+    表头结构、列序与勾选列由前端 ``layout`` 决定（六组业务域是前端视图配置的
+    SSOT）；字典名称 / 单位 / 精度 / 派生公式由后端 ``ops_metric_dict`` 补全。
+    类型列转中文，数值写真数字并配数字格式（显示带千分位、Excel 仍可计算），
+    缺失写 ``--``，真实 0 显示 ``0``。
+
+    Args:
+        start: 起始日期（含），Query 别名 ``from``。
+        end: 截止日期（含），Query 别名 ``to``。
+        layout: 分组布局 JSON，见 :mod:`backend.app.ops_daily_export`。
+        shop / shop_type: 可选精确筛选，与 ``/data`` 同口径。
+
+    Returns:
+        Response: xlsx 二进制流，文件名 ``店铺运营数据_{from}_{to}.xlsx``；
+        ``X-Export-Rows`` / ``X-Export-Columns`` 供前端回显导出规模。
+
+    Raises:
+        HTTPException: 日期 / layout 非法 400；超全量上限 400；表不可用 503。
+
+    Example:
+        GET /api/ops-daily/export?from=2026-10-01&to=2026-10-31&layout=...
+    """
+    # openpyxl 延迟导入：只读查询页启动时不该被导出依赖拖慢（与 ADR-0027 同口径）。
+    from . import ops_daily_export
+
+    if not _DATE_RE.match(start) or not _DATE_RE.match(end):
+        raise HTTPException(status_code=400, detail="from / to 必须是 YYYY-MM-DD")
+    if start > end:
+        raise HTTPException(status_code=400, detail="from 不得晚于 to")
+
+    with closing(_conn()) as conn:
+        metrics, pairs = _metric_defs(conn)
+        try:
+            groups = ops_daily_export.parse_layout(layout, metrics)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        atomic_cols = _atomic_cols(metrics)
+        where, params = _where(start, end, shop, shop_type)
+        try:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM ops_shop_daily{where}", params
+                ).fetchone()[0]
+            )
+            if total > _ALL_ROWS_CAP:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"导出共 {total} 行，超过 {_ALL_ROWS_CAP} 行上限，"
+                        "请缩小日期范围"
+                    ),
+                )
+            select_cols = ["date", "shop", "shop_type"] + atomic_cols
+            select_cols += _row_derived_exprs(pairs)
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT {', '.join(select_cols)} FROM ops_shop_daily{where} "
+                    "ORDER BY date, shop, shop_type",
+                    params,
+                ).fetchall()
+            ]
+        except sqlite3.Error as exc:
+            raise HTTPException(
+                status_code=503, detail="运营数据表不可用，请先导入运营数据"
+            ) from exc
+
+    metrics_by_key = {
+        m["metric_key"]: {**m, "precision": _precision_for(m["unit"])}
+        for m in metrics
+    }
+    row_models = [
+        {
+            "date": str(r["date"]),
+            "shop": str(r["shop"]),
+            "shop_type": str(r["shop_type"]),
+            "values": _values_from(r, metrics),
+        }
+        for r in rows
+    ]
+    content = ops_daily_export.build_workbook(groups, row_models, metrics_by_key)
+    filename = ops_daily_export.filename_for(start, end)
+    return Response(
+        content=content,
+        media_type=ops_daily_export.XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+            "X-Export-Rows": str(len(row_models)),
+            "X-Export-Columns": str(sum(len(g["keys"]) for g in groups)),
+        },
     )

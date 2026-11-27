@@ -7,10 +7,18 @@
 
 只读保证：前后对 6 张受保护表 + 4 张 ops 表逐表拍全行 sha256，不一致即失败。
 
+基线取法（2026-11-24 改）：⛔ 不写死「1564 行 / 17 店 / 8~10 月」。这些数字每加
+一个月报就集体变红，红海里分不清「真回归」和「数据涨了」，闸门等于没装。现在
+行数 / 店数 / 首末日期 / 月份集合全部从 `ops_shop_daily` 现取，接口值与直查 SQL 比对；
+「源 JSON → 库」的数据真相由 `.scratch/ops-daily/verify_month_sync.py`（独立解析、
+逐格比对）负责，两者缺一层就有一类事故没人拦。另加一条覆盖断言：月报目录里有的
+月份，库里就必须有，直接拦「新月份忘了同步」。
+
 运行：``./.venv/Scripts/python.exe -m backend.jobs.verify_ops_daily_api``
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import sqlite3
 import sys
@@ -61,6 +69,16 @@ def all_hashes() -> dict[str, str]:
         return {t: table_hash(conn, t) for t in tables}
 
 
+def month_bounds(month: str) -> tuple[str, str]:
+    """给定 ``YYYY-MM``，返回该自然月的首末日 ``YYYY-MM-01`` / ``YYYY-MM-末``。
+
+    筛选类断言需要「一个完整的自然月」当样本，⛔ 不能写死 ``2026-09-01~09-30``——
+    语料换了月份，样本区间就会筛到空集，断言退化成「0 == 0」的空转。
+    """
+    year, mm = (int(x) for x in month.split("-"))
+    return f"{year}-{mm:02d}-01", f"{year}-{mm:02d}-{calendar.monthrange(year, mm)[1]:02d}"
+
+
 def independent_derived(
     values: dict[str, Any], pairs: dict[str, tuple[str, str]]
 ) -> dict[str, float | None]:
@@ -79,6 +97,33 @@ def main() -> int:
     """执行全部断言，返回进程退出码（0 全绿 / 1 有失败）。"""
     client = TestClient(app)
     before = all_hashes()
+
+    # 语料基线**从库里现取**，⛔ 不写死「1564 行 / 17 店 / 8~10 月」这类会过期的数字：
+    # 那些常量每加一个月报就集体变红，而红海里分不清「真回归」和「数据涨了」，
+    # 闸门等于没有。本脚本的职责是**接口层契约**（API 返回值 vs 直查 SQL），
+    # 「源文件 → 库」的数据真相核对另有独立实现的 `.scratch/ops-daily/verify_month_sync.py`
+    # （不复用 ETL 解析代码，逐格比对），两者分工见 ai-rules 附录 B。
+    with closing(ops_daily.get_conn()) as conn:
+        corpus = dict(
+            conn.execute(
+                "SELECT MIN(date) AS d_from, MAX(date) AS d_through, "
+                "COUNT(*) AS rows, COUNT(DISTINCT shop) AS shops FROM ops_shop_daily"
+            ).fetchone()
+        )
+        corpus_months = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT substr(date,1,7) FROM ops_shop_daily ORDER BY 1"
+            )
+        ]
+    source_months = sorted({p.name[:7] for p in ops_daily.discover_monthly_files(ops_daily.SOURCE_DIR)})
+    # 「本月 + 上月」区间：给筛选类断言当样本月，随语料增长自动换位，不写死 9 月。
+    sample_month = corpus_months[-2] if len(corpus_months) > 1 else corpus_months[-1]
+    sample_start, sample_end = month_bounds(sample_month)
+    last_month = str(corpus["d_through"])[:7]
+    # 全语料区间：给「全区间 / 分页 / 导出 / 图表」这类需要覆盖全部月份的断言用，
+    # 随语料增长自动换位，⛔ 不再写死 from/to。
+    base = {"from": corpus["d_from"], "to": corpus["d_through"]}
 
     print("\n[1] meta 端点与字典驱动")
     r_meta = client.get("/api/ops-daily/meta")
@@ -103,10 +148,17 @@ def main() -> int:
         all(m["db_column"] == "" and m["formula"] for m in metrics if m["kind"] == "derived"),
         "派生项 db_column 为空且公式非空",
     )
-    check(meta.get("data_through") == "2026-10-31", "数据截至 2026-10-31")
-    check(meta.get("data_from") == "2026-08-01", "数据起始 2026-08-01（供前端「全区间」按钮）")
-    check(len(meta.get("shops", [])) == 17, "筛选项 17 个店铺")
-    check(meta.get("total_rows") == 1564, "meta.total_rows = 1564")
+    check(meta.get("data_through") == corpus["d_through"], f"数据截至 == 库内 MAX(date) {corpus['d_through']}")
+    check(
+        meta.get("data_from") == corpus["d_from"],
+        f"数据起始 == 库内 MIN(date) {corpus['d_from']}（供前端「全区间」按钮）",
+    )
+    check(len(meta.get("shops", [])) == corpus["shops"], f"筛选项覆盖库内全部 {corpus['shops']} 个店铺")
+    check(meta.get("total_rows") == corpus["rows"], f"meta.total_rows == 库内 COUNT(*) {corpus['rows']}")
+    check(
+        corpus_months == source_months,
+        f"库内月份集合 == 月报目录月份集合（{corpus_months}）⇒ 新增月份不会被漏同步",
+    )
 
     # 2026-11-08 D9：店铺 → 类型映射，供筛选下拉的分组 / 徽章 / 底色。
     # 必须来自库内 DISTINCT，⛔ 不在后端写死 self/pop，也不从当前页 50 行反推
@@ -115,8 +167,8 @@ def main() -> int:
     is_map = isinstance(type_by_shop, dict)
     check(is_map, "/meta 下发 shop_type_by_shop 字典")
     check(
-        is_map and len(type_by_shop) == 17,
-        f"映射覆盖全部 17 店（实为 {len(type_by_shop) if is_map else '缺失'}）",
+        is_map and len(type_by_shop) == corpus["shops"],
+        f"映射覆盖全部 {corpus['shops']} 店（实为 {len(type_by_shop) if is_map else '缺失'}）",
     )
     check(
         is_map and set(type_by_shop) == set(meta.get("shops", [])),
@@ -147,7 +199,10 @@ def main() -> int:
         "日期格式非法 → 400",
     )
     check(
-        client.get("/api/ops-daily/data", params={"from": "2026-10-31", "to": "2026-08-01"}).status_code == 400,
+        client.get(
+            "/api/ops-daily/data",
+            params={"from": corpus["d_through"], "to": corpus["d_from"]},
+        ).status_code == 400,
         "from 晚于 to → 400",
     )
     # 2026-11-08：⛔ 不再断言「未知 shop_type → 400」。类型集合改由库内
@@ -155,7 +210,7 @@ def main() -> int:
     # 筛选侧与图表侧行为不一致。未知类型按普通筛选返回空结果即可。
     unknown = client.get(
         "/api/ops-daily/data",
-        params={"from": "2026-08-01", "to": "2026-10-31", "shop_type": "xxx"},
+        params={**base, "shop_type": "xxx"},
     )
     check(unknown.status_code == 200, "未知 shop_type 不报 400（字典驱动，不写死 self/pop）")
     check(unknown.json()["total"] == 0, "未知 shop_type 按普通筛选返回 0 行")
@@ -163,11 +218,13 @@ def main() -> int:
         set(meta.get("shop_types", [])) == {"self", "pop"},
         f"/meta.shop_types 来自库内 DISTINCT shop_type（实为 {meta.get('shop_types')}）",
     )
-    base = {"from": "2026-08-01", "to": "2026-10-31"}
     r = client.get("/api/ops-daily/data", params=base)
     check(r.status_code == 200, "GET /data 返回 200")
     data = r.json()
-    check(data.get("total") == 1564, f"total = 1564（实为 {data.get('total')}）")
+    check(
+        data.get("total") == corpus["rows"],
+        f"total == 库内 COUNT(*) {corpus['rows']}（实为 {data.get('total')}）",
+    )
     check(len(data.get("rows", [])) == 50, "默认每页 50 行（SPEC §4.1 性能契约）")
     # D14：day_count 是「区间内有数据的天数」，⛔ 不是行数。用 DB 独立重算，
     # 并证明全部店铺时两者不等（total = 天数 × 店数），单店时才相等。
@@ -175,7 +232,7 @@ def main() -> int:
         expect_days = conn.execute(
             "SELECT COUNT(DISTINCT date) FROM ops_shop_daily "
             "WHERE date >= ? AND date <= ?",
-            ("2026-08-01", "2026-10-31"),
+            (base["from"], base["to"]),
         ).fetchone()[0]
         sample_shop = conn.execute(
             "SELECT shop FROM ops_shop_daily LIMIT 1"
@@ -214,17 +271,20 @@ def main() -> int:
         hit = conn.execute(
             "SELECT shop FROM ops_shop_daily WHERE shop_type = 'pop' "
             "AND date BETWEEN ? AND ? LIMIT 1",
-            ("2026-09-01", "2026-09-30"),
+            (sample_start, sample_end),
         ).fetchone()
         shop = hit[0] if hit else meta["shops"][0]
         expected = conn.execute(
             "SELECT COUNT(*) FROM ops_shop_daily "
             "WHERE date >= ? AND date <= ? AND shop = ? AND shop_type = ?",
-            ("2026-09-01", "2026-09-30", shop, "pop"),
+            (sample_start, sample_end, shop, "pop"),
         ).fetchone()[0]
-    filt = {**base, "shop": shop, "shop_type": "pop", "from": "2026-09-01", "to": "2026-09-30"}
+    filt = {**base, "shop": shop, "shop_type": "pop", "from": sample_start, "to": sample_end}
     fr = client.get("/api/ops-daily/data", params=filt).json()
-    check(expected > 0, f"筛选样本非空（{shop} 在 9 月有 {expected} 行），断言不空转")
+    check(
+        expected > 0,
+        f"筛选样本非空（{shop} 在 {sample_month} 有 {expected} 行），断言不空转",
+    )
     check(fr["total"] == expected, f"筛选 total 与 DB 直查一致（{fr['total']} == {expected}）")
     check(
         all(x["shop"] == shop and x["shop_type"] == "pop" for x in fr["rows"]),
@@ -251,12 +311,17 @@ def main() -> int:
                 row_mismatches += 1
     check(row_mismatches == 0, f"50 行 × 5 派生与独立公式零误差（不一致 {row_mismatches} 处）")
 
-    # summary = 筛选范围整体先求和再相除，用 DB 直查独立聚合
+    # summary = 筛选范围整体先求和再相除，用 DB 直查独立聚合。
+    # ⚠️ 独立 SQL 必须带与接口同一个 WHERE：2026-11-24 新增 2026-07 月报后本条转红，
+    # 才暴露出原写法漏了区间过滤——它拿全库合计去比筛选区间结果，此前只是
+    # 「语料恰好等于筛选区间」才一直没报错。少一个月多一个月都会假红/假绿。
     with closing(ops_daily.get_conn()) as conn:
         cols = sorted({c for pair in pairs.values() for c in pair})
         sums = dict(
             conn.execute(
-                f"SELECT {', '.join(f'SUM({c}) AS {c}' for c in cols)} FROM ops_shop_daily"
+                f"SELECT {', '.join(f'SUM({c}) AS {c}' for c in cols)} FROM ops_shop_daily "
+                "WHERE date >= ? AND date <= ?",
+                (base["from"], base["to"]),
             ).fetchone()
         )
     expect_summary = independent_derived(sums, pairs)
@@ -290,8 +355,14 @@ def main() -> int:
     )
 
     print("\n[6] 导出全量请求")
-    check(len(full["rows"]) == full["total"] == 1564, "all=true 返回筛选全量 1564 行")
-    check(full["page_size"] == 1564 and full["page"] == 1, "全量模式 page_size 回填真实行数")
+    check(
+        len(full["rows"]) == full["total"] == corpus["rows"],
+        f"all=true 返回筛选全量 {corpus['rows']} 行",
+    )
+    check(
+        full["page_size"] == corpus["rows"] and full["page"] == 1,
+        "全量模式 page_size 回填真实行数",
+    )
     check(
         all(set(x["values"]) == keys for x in full["rows"]),
         "全量行键集合仍与字典一致（导出列序可依赖 meta）",
@@ -312,10 +383,13 @@ def main() -> int:
 
     print("\n[7.5] 月度趋势点（方案 C 数据源：仍只有两个 GET）")
     monthly = data.get("monthly", [])
-    check(len(monthly) == 3, f"全区间 monthly = 3 个月（实为 {len(monthly)}）")
     check(
-        [m["month"] for m in monthly] == ["2026-08", "2026-09", "2026-10"],
-        "月份升序且格式 YYYY-MM",
+        len(monthly) == len(corpus_months),
+        f"全区间 monthly = {len(corpus_months)} 个月（实为 {len(monthly)}）",
+    )
+    check(
+        [m["month"] for m in monthly] == corpus_months,
+        "月份升序且与库内 DISTINCT 月份一致（新增月份自动进图）",
     )
     # 独立 SQL：用 LIKE 而不是 substr，避免「接口自己验自己」
     mismatches = 0
@@ -342,7 +416,7 @@ def main() -> int:
                 mismatches += 1
     check(
         mismatches == 0,
-        f"3 个月 ×（合计 / 访客 / 分类型 / 拆分求和）与独立 SQL 零误差（不一致 {mismatches} 处）",
+        f"{len(monthly)} 个月 ×（合计 / 访客 / 分类型 / 拆分求和）与独立 SQL 零误差（不一致 {mismatches} 处）",
     )
     check(
         all(set(m["by_type"]) == {"pop", "self"} for m in monthly),
@@ -366,22 +440,22 @@ def main() -> int:
         < sum(m["sales_amount"] or 0 for m in monthly),
         "按店铺筛选时 monthly 随之收窄（与 KPI 卡同批数据）",
     )
-    # 首屏场景：默认近 30 天只落在 10 月，monthly 仍必须给全库 3 个月，
-    # 否则图表只有 1 个点、算不出月份间环比、首屏变空态。
+    # 首屏场景（D13）：默认区间是最后一个有数据月份的整月自然段，只落在一个月，
+    # monthly 仍必须给全库所有月份，否则图表只有 1 个点、算不出月份间环比、首屏变空态。
     single_month = client.get(
-        "/api/ops-daily/data", params={"from": "2026-10-02", "to": "2026-10-31"}
+        "/api/ops-daily/data",
+        params={"from": f"{last_month}-01", "to": corpus["d_through"]},
     ).json()
     check(
-        [m["month"] for m in single_month["monthly"]]
-        == ["2026-08", "2026-09", "2026-10"],
-        "默认 30 天区间 monthly 仍含全库 3 个月（首屏能算环比，不空态）",
+        [m["month"] for m in single_month["monthly"]] == corpus_months,
+        f"默认整月区间 monthly 仍含全库 {len(corpus_months)} 个月（首屏能算环比，不空态）",
     )
     empty = client.get(
         "/api/ops-daily/data", params={"from": "2027-01-01", "to": "2027-01-31"}
     ).json()
     check(
         empty["monthly"] == monthly,
-        "无数据的日期区间 monthly 仍为全库 3 行（图表是历史走势，不随日期收窄）",
+        f"无数据的日期区间 monthly 仍为全库 {len(corpus_months)} 行（图表是历史走势，不随日期收窄）",
     )
 
     print("\n[8] 字典驱动：临时库新增 1 项派生指标，接口 0 改码自动出列")

@@ -1,4 +1,4 @@
-// 店铺运营数据页的纯函数层：类型镜像、格式化判定、CSV 拼装、分批参数、涨跌判定。
+// 店铺运营数据页的纯函数层：类型镜像、格式化判定、导出布局、涨跌判定。
 //
 // ⚠️ 本文件**不承载列定义**：指标列与公式的唯一来源是后端 ops_metric_dict，
 //    由 /api/ops-daily/meta 下发。这里只镜像响应类型与枚举，新增指标 0 改码。
@@ -86,10 +86,6 @@ export interface OpsQuery {
 export const EMPTY = "--";
 /** 每页行数：DOM 单元格数 ≈ 50 × 24，与数据总量解耦（SPEC §4.1）。 */
 export const PAGE_SIZE = 50;
-/** 导出每批行数。 */
-export const EXPORT_BATCH = 500;
-/** 导出并发上限。 */
-export const EXPORT_CONCURRENCY = 4;
 /** 筛选防抖时长（毫秒）。 */
 export const FILTER_DEBOUNCE_MS = 250;
 
@@ -143,18 +139,17 @@ export function groupFixed(fixed: string): string {
 }
 
 /**
- * 导出用的基线格式化：**不带千位分隔符**。
+ * 展示基线格式化：**不带千位分隔符**（`formatValue` 在其上分组）。
  *
  * @remarks
- * 屏幕展示用 `formatValue()`（带千分位），CSV 导出用本函数。两者数值完全一致、
- * 只是文本表示不同；⛔ 不要把带千分位的值塞进 CSV —— 逗号会触发 `csvCell`
- * 转义，Excel 打开后整列变成文本，求和 / 透视全部失效。
+ * 百分比以小数存储（后端 0.075 = 7.5%），这里乘 100 并补 %。
+ * 真实 0 返回 "0" 而不是 "0.00"，让「零」和「缺失」一眼可分。
  *
  * @param value - 后端返回的数值。
  * @param metric - 对应指标的字典项；缺失时按默认 2 位小数处理。
  * @returns 纯数值文本；缺失返回 "--"，真实 0 返回 "0"。
  */
-export function formatCsvValue(
+function formatPlainValue(
   value: number | null | undefined,
   metric?: Pick<OpsMetric, "unit" | "precision">,
 ): string {
@@ -166,12 +161,13 @@ export function formatCsvValue(
 }
 
 /**
- * 屏幕展示格式化：在 `formatCsvValue()` 的基线上给整数部分加千位分隔符。
+ * 屏幕展示格式化：整数部分加千位分隔符。
  *
  * @remarks
  * 百分比以小数存储（后端 0.075 = 7.5%），这里乘 100 并补 %；
  * 真实 0 一律显示 "0" 而不是 "0.00"，让「零」和「缺失」一眼可分。
- * 表格单元格、KPI 卡共用本函数；CSV 导出走 `formatCsvValue()`。
+ * 表格单元格与 KPI 卡共用本函数；导出走服务端 xlsx（数字格式负责千分位），
+ * ⛔ 不再由前端拼 CSV。
  *
  * @example
  * ```ts
@@ -186,7 +182,7 @@ export function formatValue(
   value: number | null | undefined,
   metric?: Pick<OpsMetric, "unit" | "precision">,
 ): string {
-  const raw = formatCsvValue(value, metric);
+  const raw = formatPlainValue(value, metric);
   if (raw === EMPTY || raw === "0") return raw;
   if (metric?.unit === "%") return `${groupFixed(raw.slice(0, -1))}%`;
   return groupFixed(raw);
@@ -214,75 +210,41 @@ export function queryString(q: OpsQuery): string {
 }
 
 /**
- * 算出导出的分批页码列表。
+ * 把页面的分组投影序列化成后端导出用的 ``layout`` 参数。
  *
  * @remarks
- * 为什么分批：单次 `all=true` 会把全量 JSON 一次性塞进后端内存与浏览器主线程，
- * 数据量增长后是首要爆点。分批后单次响应恒为 batchSize 行。
+ * 六组业务域是**前端视图层配置**（SSOT）：组名、组序、组内列序与勾选列都在
+ * `visibleGroups` 里定稿，后端只按此渲染，⛔ 复制一份分组常量。
+ * 组内空组已被 `groupMetricsForDisplay()` 过滤，不会下发空组。
  *
- * @param total - 筛选后的总行数。
- * @param batchSize - 每批行数，默认 500。
- * @returns 页码数组，从 1 开始。
+ * @param groups - 当前可见的分组投影（页面表头的同一份数据）。
+ * @returns JSON 字符串，形如 `[{"title":"店铺核心数据","keys":["sales_amount",...]}]`。
  * @example
  * ```ts
- * exportPages(1564); // [1, 2, 3, 4]
- * exportPages(0);    // []
+ * buildOpsExportLayout(visibleGroups.value);
  * ```
  */
-export function exportPages(total: number, batchSize = EXPORT_BATCH): number[] {
-  const pages: number[] = [];
-  for (let p = 1; (p - 1) * batchSize < total; p++) pages.push(p);
-  return pages;
-}
-
-/**
- * CSV 单元格转义：含逗号、引号、换行时用双引号包裹，内部引号翻倍。
- *
- * @param text - 已格式化的单元格文本。
- * @returns 可直接拼进 CSV 行的文本。
- * @example
- * ```ts
- * csvCell('含,逗号'); // '"含,逗号"'
- * ```
- */
-export function csvCell(text: string): string {
-  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
-  return text;
-}
-
-/**
- * 把多批行拼成 CSV 文本（**不含 BOM**，BOM 在下载时由 Blob 加）。
- *
- * @remarks
- * 用数组 + join 而不是 `str += line`：字符串反复累加在行数上万时会退化成
- * O(n²) 拷贝。列顺序严格按 metrics 传入顺序（= 当前勾选顺序）。
- *
- * @param metrics - 当前勾选的指标字典项（顺序即列序）。
- * @param rows - 按页码顺序拼好的全量行。
- * @returns CSV 文本，首行为表头，行尾用 CRLF（Excel 兼容更好）。
- * @example
- * ```ts
- * buildOpsCsv([{ cn_name: "销售额", metric_key: "sales_amount" } as OpsMetric],
- *             [{ date: "2026-08-01", shop: "A", shop_type: "pop",
- *                values: { sales_amount: null } }]); // 数据行为 -- 原样保留
- * ```
- */
-export function buildOpsCsv(metrics: OpsMetric[], rows: OpsDailyRow[]): string {
-  const lines: string[] = [];
-  lines.push(
-    ["日期", "店铺", "类型", ...metrics.map((m) => m.cn_name)]
-      .map(csvCell)
-      .join(","),
+export function buildOpsExportLayout(groups: readonly OpsMetricGroupView[]): string {
+  return JSON.stringify(
+    groups.map((g) => ({
+      title: g.title,
+      keys: g.cells.map((c) => c.metric.metric_key),
+    })),
   );
-  const byKey = new Map(metrics.map((m) => [m.metric_key, m]));
-  for (const row of rows) {
-    const cells = [row.date, row.shop, row.shop_type];
-    for (const m of metrics) {
-      cells.push(formatCsvValue(row.values[m.metric_key], byKey.get(m.metric_key)));
-    }
-    lines.push(cells.map(csvCell).join(","));
-  }
-  return lines.join("\r\n");
+}
+
+/**
+ * 导出文件名（不含路径），与后端 ``filename_for`` 同一规则。
+ *
+ * @remarks 浏览器以 `<a download>` 的值为准，忽略后端 ``Content-Disposition``，
+ * 所以两处必须同时改，否则页面显示的文件名与 API 直下不一致。
+ *
+ * @param from - 起始日期（含）。
+ * @param to - 截止日期（含）。
+ * @returns 形如 ``店铺运营数据_2026-10-01_2026-10-31.xlsx``。
+ */
+export function opsExportFilename(from: string, to: string): string {
+  return `店铺运营数据_${from}_${to}.xlsx`;
 }
 
 /**
@@ -518,37 +480,6 @@ export function matchQuickRange(
 ): string | null {
   if (!from || !to) return null;
   return items.find((i) => i.from === from && i.to === to)?.key ?? null;
-}
-
-/**
- * 默认店铺（D13）：首屏预选的店铺名。
- *
- * @remarks
- * ⚠️ 店铺名是**业务事实**、不在 `ops_metric_dict` 里 ⇒ 走前端配置常量，
- * ⛔ 不进字典表（字典只管指标列，掺入店铺会让「字典驱动列」语义变浑）。
- *
- * ⛔ 落地时**必须**配合 `resolveDefaultShop()` 做存在性校验：
- * 店铺改名 / 库未导入该店时降级为「全部店铺」，否则会静默筛空、页面看着正常却是 0 行。
- */
-export const DEFAULT_SHOP = "钻芯旗舰店";
-
-/**
- * 校验默认店铺是否存在，不存在则降级为「全部店铺」（D13）。
- *
- * @remarks
- * 「全部店铺」在本页的约定值是**空串**（`/data` 的 `shop` 参数为空即不过滤）。
- *
- * @param shops - `/meta.shops`（库内 `DISTINCT shop`）；`meta` 未就绪时为 undefined。
- * @returns 默认店铺名，或空串（全部店铺）。
- * @example
- * ```ts
- * resolveDefaultShop(["钻芯旗舰店", "京喜自营"]); // "钻芯旗舰店"
- * resolveDefaultShop(["京喜自营"]);               // ""
- * ```
- */
-export function resolveDefaultShop(shops?: readonly string[] | null): string {
-  if (!shops || !shops.length) return "";
-  return shops.includes(DEFAULT_SHOP) ? DEFAULT_SHOP : "";
 }
 
 /** 涨跌方向：up=涨（绿）、down=跌（红）、flat=持平或无法比较。 */
@@ -827,7 +758,7 @@ export function metricTitle(m: OpsMetric, dict: OpsMetric[]): string {
  * 依此类推。位置从字典现推，⛔ 不硬编码任何 key 或序号，新增指标 0 改码。
  *
  * ⚠️ 这是**视图投影**：DB `ops_metric_dict.sort_order` 仍是存储序的唯一
- * 事实来源，本函数只决定页面与导出 CSV 的排列。若未来出现第 2 个列序
+ * 事实来源，本函数只决定页面与导出的排列。若未来出现第 2 个列序
  * 消费者，应把重排下沉到 `/meta` 下发，避免两处各排一次。
  * 分母不在字典、或公式无法解析的派生列，按字典相对顺序追加末尾，
  * 保证不丢列、不重复。
@@ -1013,7 +944,7 @@ export function groupMetricsForDisplay(
  * 把分组投影摊平回指标数组。
  *
  * @remarks
- * 表头、`tbody` 数据行与 `buildOpsCsv()` 导出**必须共用这一份列序**，
+ * 表头、`tbody` 数据行与导出 `layout` **必须共用这一份列序**，
  * 否则组名行的 `colspan` 会与数据列错位（SPEC F-05 的分组版）。
  *
  * @param groups - `groupMetricsForDisplay()` 的结果。
