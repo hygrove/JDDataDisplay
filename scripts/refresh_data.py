@@ -18,16 +18,22 @@
 职责：
   1. 调用 backend.jobs.run_batch.run_once() 跑完整批处理（Excel -> SQLite -> JSON）。
      **这一步不依赖 uvicorn 服务是否启动**，服务没起也照样把最新数据准备好；
-  2. 可选：尽力 POST /api/refresh，仅用于让「正好在运行」的服务立刻清缓存（失败忽略）；
-  3. 把结果与批处理捕获输出以 UTF-8 追加写进 logs/refresh.log。
+  2. 附加环节：调用 backend.jobs.brush_order.import_all() 增量导入刷单（补单）表。
+     ⚠️ 它**不属于主链**：失败只在日志里留一行 ``BRUSH FAIL``，退出码照旧由主链决定
+     （理由见 `brush_ingest_step` 的 docstring）；用 `--no-brush` 可整段跳过；
+  3. 可选：尽力 POST /api/refresh，仅用于让「正好在运行」的服务立刻清缓存（失败忽略）；
+  4. 把结果与批处理捕获输出以 UTF-8 追加写进 logs/refresh.log。
 
 环境变量：
   JD_REFRESH_URL            刷新接口地址，默认 http://127.0.0.1:8000/api/refresh
   JD_REFRESH_POST_TIMEOUT   尽力 POST 的超时秒数，默认 10
+  JD_DB_PATH                数据库文件位置（主链与刷单环节共用）；临时库自测时指向副本，
+                            ⚠️ 必须是**生产库的拷贝**，否则受保护表指纹核对没有意义
 
 用法：
-  python scripts/refresh_data.py            # 跑批 + 尽力 POST
-  python scripts/refresh_data.py --no-post  # 只跑批（Docker / 无服务场景推荐）
+  python scripts/refresh_data.py            # 跑批 + 刷单导入 + 尽力 POST
+  python scripts/refresh_data.py --no-post  # 跑批 + 刷单导入，不通知服务
+  python scripts/refresh_data.py --no-brush # 只跑主链（跳过刷单附加环节）
 
 退出码：
   0 = 成功；1 = 失败（供计划任务 / cron 判断是否报警）。
@@ -91,6 +97,59 @@ def best_effort_post(url: str, timeout: float) -> str:
         return f"POST SKIP ({type(e).__name__}: {e})"
 
 
+def brush_ingest_step() -> str:
+    """夜链附加环节：导入刷单（补单）Excel 到 ``brush_*`` 表，返回一行结果文本。
+
+    为什么失败只记日志、不改退出码：主链语义是「run_batch 失败 ⇒ 整链失败」，
+    而刷单是**后加的独立模块**（自成一套 ``brush_`` 表，不参与 daily_detail）。
+    若让它拖垮整链，一份放错目录名的补单表就会让运营数据/库存页一起停更，
+    还会触发计划任务的误报警。⚠️ 因此这里刻意**捕获一切异常**并降级成日志，
+    真实故障要看 ``BRUSH FAIL`` 这行，而不是退出码。
+
+    Returns:
+        str: 一行以 ``BRUSH `` 开头的结果文本，供 log() 落盘：
+            成功 ``BRUSH OK files=… rows=… changed=…``；
+            失败 ``BRUSH FAIL (…)`` / ``BRUSH SKIP (…)``（⛔ 返回空串，
+            否则调用方无法区分「没跑」和「跑成 0 行」）。
+    """
+    try:
+        from backend.jobs.brush_order import get_conn, import_all
+    except Exception as e:  # noqa: BLE001 —— 依赖缺失同样只降级，不拖垮主链
+        return f"BRUSH SKIP (import: {type(e).__name__}: {e})"
+
+    conn = None
+    try:
+        conn = get_conn()
+        r = import_all(conn)
+        return (
+            f"BRUSH OK files={len(r['files'])} rows={r['rows']} changed={r['changed']} "
+            f"skipped={r['skipped']} warnings={r['warnings']}"
+        )
+    except Exception as e:  # noqa: BLE001
+        return f"BRUSH FAIL ({type(e).__name__}: {e})"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def log_rotation_step() -> str:
+    """夜链收尾：轮转 logs/*.log，只留最近 7 天。失败只记日志、不改退出码（同 brush）。
+
+    Returns:
+        str: 一行以 ``CLEAN `` 开头的结果文本：
+             ``CLEAN OK deleted=… bytes=…`` / ``CLEAN FAIL (…)``。
+    """
+    try:
+        from backend.jobs.workspace_cleanup import run as cleanup_run
+    except Exception as e:  # noqa: BLE001 —— 依赖缺失同样只降级，不拖垮主链
+        return f"CLEAN SKIP (import: {type(e).__name__}: {e})"
+    try:
+        r = cleanup_run(mode="on", logs_only=True)
+        return f"CLEAN OK deleted={len(r['deleted'])} bytes={r['total_bytes']}"
+    except Exception as e:  # noqa: BLE001
+        return f"CLEAN FAIL ({type(e).__name__}: {e})"
+
+
 def main() -> int:
     """执行一次完整刷新，返回进程退出码。
 
@@ -99,6 +158,8 @@ def main() -> int:
     """
     parser = argparse.ArgumentParser(description="刷新 JD 数据（跑批处理 + 可选通知服务）")
     parser.add_argument("--no-post", action="store_true", help="跳过向服务 POST 刷新通知")
+    parser.add_argument("--no-brush", action="store_true", help="跳过刷单（补单）表导入附加环节")
+    parser.add_argument("--no-clean", action="store_true", help="跳过 logs 日志轮转（保留最近 7 天）")
     parser.add_argument("--url", default=DEFAULT_URL, help=f"刷新接口地址，默认 {DEFAULT_URL}")
     parser.add_argument("--post-timeout", type=float, default=DEFAULT_POST_TIMEOUT, help="POST 超时秒数")
     args = parser.parse_args()
@@ -132,8 +193,15 @@ def main() -> int:
     if tail:
         log(f"BATCH OUTPUT:\n{tail}")
 
+    if not args.no_brush:
+        # 附加链路：放在主链之后、通知服务之前，无论 OK/FAIL/SKIP 都不影响退出码
+        log(brush_ingest_step())
+
     if not args.no_post:
         log(best_effort_post(args.url, args.post_timeout))
+
+    if not args.no_clean:
+        log(log_rotation_step())
 
     log("===== refresh end " + ("ok" if ok else "fail") + " =====")
     return 0 if ok else 1
