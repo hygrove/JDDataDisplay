@@ -60,14 +60,24 @@
 - **为什么**：库存快照是「某店某日一次库存状态的完整导出」，全部下游消费（矩阵表 / 补货 / 预警 / 结构分布）只用**单行快照内**的列，⛔ **无任何跨日期聚合**——补货的「近30日出库」「30日有货天数」是**源表自带的列**（`inventory_metrics.CITY_SUFFIXES`），后台导出时已算好。故删旧日期**不会**让任何业务数字算错。
 - **保留策略**：每店保留**自己最新一份**快照（per-shop），旧的**永久删除**（真删，不进回收站）。正常情况三店同日下载 ⇒ 等价于「只保留最新一天」；某店漏下载时该店保留自己上一份，⛔ 不被删空（历史时点商家后台导不出来，删了不可再生）。
 - **推论**：⛔ **不要把「长表只增不减」套到快照表上**，也别把快照表的删旧策略套到长表上。判据是「这张表是不是快照表」，不是「项目里有没有 DELETE」。
+- **2026-11-25 补第三种语义（订单台账表）**：`brush_order`（刷单/补单）既不是长表也不是快照表——
+  它的行身份是**订单号**（`UNIQUE (order_no)`），页面删一行 = **硬删数据行 + 登记 `brush_row_tombstone`**，
+  导入时命中墓碑即跳过。因此「项目里出现了 `DELETE FROM brush_order`」**不违反** §1.1：
+  §1.1 禁的是把**事实来源**从长表里移走导致僵尸行，而补单台账的源头是手工 Excel，
+  删除的持久性由墓碑保证（⛔ 靠"导入时不写回"这种隐式行为）。
+  判据仍是同一句：**先看表语义，再决定能不能删**。论据 `docs/adr/0025-brush-order-module.md`。
 - **论据**：`docs/adr/0015-inventory-snapshot-retention.md`（保留口径、删除顺序自愈论证、与 ADR-0006 回收站语义的边界）。
 
 ### 1.6 运营数据写端点必须复用既有 CRUD 函数
 
 - **约束**：网页写操作只调 `ops_daily.insert_row` / `update_row` / `delete_row`，⛔ 不写裸 `UPDATE ops_shop_daily SET ...`。
 - **为什么**：这三个函数自动置 `is_manual = 1`（人工修订跨次导入存活）、删除自动登记墓碑（不会被导入「复活」）。绕过它们会让人工值被下次导入悄悄改回，**零报错**。`metrics` 的键还要过 `ATOMIC_KEYS` 白名单：5 个派生指标是 `SUM/SUM` 现算、不落库，写了也白写。
-- **怎么验证**：`python -m backend.jobs.verify_ops_daily_write_api`（66 断言，含 `is_manual` / 墓碑 / 派生列拒绝 / 409 乐观锁）。
+- **怎么验证**：`python -m backend.jobs.verify_ops_daily_write_api`（89 断言，含 `is_manual` / 墓碑 / 派生列拒绝 / 409 乐观锁）。
 - **论据**：`docs/adr/0022-ops-daily-crud-sync.md`。
+- **2026-11-25 扩展到刷单模块**：`/api/brush-order/*` 的写端点同样只调
+  `brush_order.insert_row` / `delete_row` / `restore_tombstone`，⛔ 不写裸 `UPDATE/DELETE brush_order …`——
+  同样因为「置 `is_manual`」与「登记墓碑」这两件事只在函数里做，绕过就静默失效。
+  验证：`python -m backend.jobs.verify_brush_order_write_api`（62 断言）；论据 `docs/adr/0025-brush-order-module.md`。
 
 ---
 
@@ -125,7 +135,8 @@
 - **echarts 读不到 CSS 变量**（`var(--x)` 只生效于 CSS 属性，写进 SVG `fill` 静默失效）→ 用 `utils/cssVar.ts` 的 `cssVar()` 从 `:root` 读真实色值 + `withAlpha()`。SVG 三坑：①`getBBox()` 散点符号返退化值→用 `getBoundingClientRect()`；②只靠 `stroke` 认 markLine 会误计→还要匹配单段直线 `d`；③markLine label 一横一竖必打架→阈值数字放图下说明行。
 - **跨浏览器布局炸弹**：「定高容器 + `align-items:flex-end` + 内容 `height:auto`」三者同现（Edge 与 Chrome 不一致）→ 修法：容器不定高 + `flex-start` + 显式 `line-height`（不用 `normal`）。headless 下差异常不复现，改中间量排查。
 - **MonthCompareTable 特定口径**（2026-10-13 落地）：用 `rangeMap` 非 `rawRanges`；`target=min(各月天数)`，`trimToDays` 绝不反向延长；默认展开必补 `onMounted` 初始化（否则"开着但空白"）。改前 grep `utils/month.ts` + `DateRangePicker.vue`。
-- **真浏览器实测要点**（Edge + CDP，⛔ 别用 agent-browser 的 Chromium）：视口设 1500×950；点击前 `scrollIntoView`；用 `data-testid` 区分表头与数据行；"看起来没变化"先 Ctrl+F5 排除缓存。
+- **真浏览器实测要点**（Edge + CDP，⛔ 别用 agent-browser / 内置浏览器连接器的 Chromium——它的视口会被压扁到 `main` 可视高 25px，布局与吸顶根本量不出来）：用 playwright `channel: "msedge"` 显式设视口 1500×950；点击前 `scrollIntoView`；用 `data-testid` 区分表头与数据行；"看起来没变化"先 Ctrl+F5 排除缓存。模板见 `verify_brush_sticky.mjs`。
+- **几何断言要拿眼睛能看到的证据**：判断"谁压在最上层"用 `document.elementFromPoint`（`querySelector` 返的是 DOM 首个匹配，不是最上面那个）；`getBoundingClientRect().top`（屏幕坐标，判吸附结果）与 `getComputedStyle().top`（CSS 值，判停靠线算法）分开命名，混在一处断言必假绿。
 
 ---
 
@@ -152,6 +163,20 @@
 - **推前扫描四件套**：①`.gitignore` 双保险复核 ②密钥正则（`api_key|secret|token|private key|sk-|ghp_`）③外网硬编码 IP（排除 `127.0.0.1`/`0.0.0.0`/`localhost`）④真实店铺名/手机号。
 - **推前必过验证闸门**（§3）：后端真导入 + 后端单测 + 前端 `npm run build` + `npm run verify:tokens`（纯静态项）。红灯不推。
 - ⚠️ **并行跑「前端 build」与「后端真导入」会假报** `RuntimeError: Directory 'frontend/dist/assets' does not exist`——build 会清空重写 `dist/assets`，撞上后端导入读目录。**不是真 bug**，串行重跑即过。验证项之间要么串行，要么后端导入放最后。
+
+### 6.2 工作区清理（workspace_cleanup，ADR-0026）
+
+- **只删规则白名单命中的可再生产物**（`backend/jobs/workspace_cleanup.py` 的 `FULL_RULES`/`LOG_RULES`），红线区用 `PROTECTED_REL` 绝对前缀保护（`ResourceData` / `.venv` / `.git` / `frontend/dist` / `docs` / `app.db` / `tray.lock` / `.env` 等），任何规则命中都被拒并记报告。⛔ **不要把 `.gitignore` 当清理清单**：`ResourceData`、`*.db`、`frontend/dist` 都在里面，`git clean -xdf` 会把业务数据 + 生产库 + 生产页面一起删掉。
+- **三态 `off/dry-run/on`，默认 dry-run**，`on` 必须 `--yes`（`--logs-only` 除外）。手动清理路径：
+  ```bash
+  python -m backend.jobs.workspace_cleanup --mode dry-run   # 先出报告（不删）
+  python -m backend.jobs.workspace_cleanup --mode on --yes  # 真删
+  ```
+  **双击入口**：项目根 `clean_workspace.bat`（纯 ASCII，`chcp 65001` + `PYTHONUTF8=1`，中文菜单在 Python 里）双击即进交互菜单 `[1] 预览 / [2] 真删 / [3] 只轮日志`；无参数跑 `python -m backend.jobs.workspace_cleanup` 同效。
+- **占用探测**：删前对每个目标做「重命名再改回」试探，被进程占用的跳过并报 `locked`（Edge 的 profile 目录常被占）。⛔ 脚本**默认不杀进程**；`--kill-locked` 可选、**窄杀**——只杀命令行里带着该 profile 绝对路径的 edge/chrome 进程，绝不无差别杀浏览器（会关掉用户正在用的 Edge、或误杀 uvicorn/托盘）。
+- **CDP 探针 profile 约定（断来源）**：真浏览器验收脚本一律 `mkdtemp(tmpdir())` 起 `--user-data-dir`，`finally` 里 `rm(profile, {recursive:true, force:true})` 清理。⛔ 禁止再把 profile 落在 `.scratch/<feature>/edge-*`——那是 2.5G 淤积的元凶。
+- **`.scratch` 生命周期**：feature 关闭时放一个空文件 `.scratch/<feature>/.done`；标记后 7 天，清扫该 feature 除 `SPEC.md`/`issues/`/`map.md`/标记文件外的产物。标记人工逐个下，⛔ 不自动猜。
+- **日志轮转已并入夜链**：`scripts/refresh_data.py` 的 `log_rotation_step()` 随每晚 `JDViz_DailyRefresh` 自动清 `logs/*.log`（留 7 天），失败只写 `CLEAN FAIL` 不改退出码；`--no-clean` 可跳过。
 
 ---
 
@@ -199,29 +224,49 @@
 - `backend/tests/test_erp_map.py`：ERP 映射。
 - `backend/tests/test_inventory_api.py`：库存 API。**⚠️ 需真实 DB**，空库时大面积失败（`no such table: inventory_daily`）——那**不是**回归，是缺数据；跑前设 `JD_DB_PATH` 指向有数据的库。
 - `backend/tests/test_inventory_refresh.py`：库存刷新端点的**真删开关**（ADR-0028）——`?apply=true` 真删旧快照（源文件 + 入库行）、不带 apply 恒 dry-run、**双闸门**（env=on 但没带 apply 仍不删；env=off 即使带 apply 也不删）、响应带删除概要。⛔ 它会**真删文件**：fixture 全程在临时源目录 + 临时库上跑（monkeypatch `jobdb.DB_PATH` / `config.INVENTORY_SOURCE_DIR` / 图片目录），⛔ 不碰生产。
-- 跑法（**必须在 `backend/` 目录下**）：`python -m unittest discover -s tests -v`（或指定单模块 `python -m unittest tests.test_alert_rules -v`）。⚠️ 2026-11-08 实测：从仓库根跑 `python -m unittest backend.tests.test_alert_rules` 会报 `ModuleNotFoundError: No module named 'jobs'`——测试模块内是 `from jobs.xxx import ...`，只有把 `backend/` 作为包根才解析得到；从 `backend/` 目录全量 discover 共 **178 个用例全绿**（早期文档记的 137 是只跑部分模块时的数字，已作废）。
+- `backend/tests/test_workspace_cleanup.py`：工作区清理的纯判定（红线保护 / 年龄门槛 / keep_newest / 规则安全扫描，9 断言，全临时目录、不碰真实项目）。
+- 跑法（**必须在 `backend/` 目录下**）：`python -m unittest discover -s tests -v`（或指定单模块 `python -m unittest tests.test_alert_rules -v`）。⚠️ 2026-11-08 实测：从仓库根跑 `python -m unittest backend.tests.test_alert_rules` 会报 `ModuleNotFoundError: No module named 'jobs'`——测试模块内是 `from jobs.xxx import ...`，只有把 `backend/` 作为包根才解析得到；从 `backend/` 目录全量 discover 共 **187 个用例全绿**（早期文档记的 137 是只跑部分模块时的数字，已作废）。
 
 ### 后端 · ops-daily 独立断言（⛔ 不用 pytest，独立 `__main__` 入口）
 - `python -m backend.jobs.verify_ops_daily`（**48 断言**，临时库）：表结构 / 指标字典 / 1564 行导入 / NULL 与 0 / 8-9 月源真值重算 / 10 月假零 / 幂等 / 增删改查与人工保护 / 删除墓碑 / 受保护表指纹与回滚 / 畸形源文件。样本行按数值定位（`ABS(...)<1e-6`）或 `WHERE date=... LIMIT 1` 动态取，⛔ 不硬编码店铺名。
-- `python -m backend.jobs.verify_ops_daily_api`（**62 断言**，TestClient 真发请求）：`/meta` 字典 24 项、`shop_type_by_shop` 覆盖 17 店且与库内 `GROUP BY shop / MIN(shop_type)` 独立重算逐项一致（D9 新增 5 条）、`shop_types` 来自库内 `DISTINCT`、默认页大小 50、未知 `shop_type` 返回 200 + `total=0`（⛔ 不写死 `self/pop` 白名单）、三条件筛选与 DB 直查一致、派生 `SUM/SUM` 独立重算、`monthly` 全库月份口径、字典驱动新增项 0 改码出列、`response_model` 与 OpenAPI、10 张表只读隔离、**D14 的 `day_count` 独立重算 / 全部店铺时 ≠ total / 单店时 == total（3 条）**。⚠️ 必须从**仓库根**以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。⚠️ 该脚本依赖**生产库真实数据**（写死 1564 行 / 17 店 / 2026-10-31），源码快照工作区无 `app.db` 时会失败，不是回归。
+- `python -m backend.jobs.verify_ops_daily_api`（**63 断言**，TestClient 真发请求）：`/meta` 字典 24 项、`shop_type_by_shop` 覆盖库内全部店铺且与库内 `GROUP BY shop / MIN(shop_type)` 独立重算逐项一致、`shop_types` 来自库内 `DISTINCT`、默认页大小 50、未知 `shop_type` 返回 200 + `total=0`（⛔ 不写死 `self/pop` 白名单）、三条件筛选与 DB 直查一致、派生 `SUM/SUM` 独立重算（**必须带与接口同一个 WHERE**，2026-11-24 补：漏了它就一直拿全库合计比筛选区间结果，靠「语料恰好等于区间」假绿了两个月）、`monthly` 全库月份口径、字典驱动新增项 0 改码出列、`response_model` 与 OpenAPI、10 张表只读隔离、D14 的 `day_count` 独立重算 / 全部店铺时 ≠ total / 单店时 == total（3 条）。⚠️ 必须从**仓库根**以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。🔴 **语料基线一律现取**（2026-11-24 改）：行数 / 店数 / 首末日期 / 月份集合全部从 `ops_shop_daily` 查，⛔ 不再写死「1564 行 / 17 店 / 8~10 月」——那种常量每加一个月报就集体变红，红海里分不清真回归和数据增长。本脚本只管**接口层契约**；「源 JSON → 库」的数据真相由下一条负责。
+- `.scratch/ops-daily/verify_month_sync.py <YYYY-MM> ...`（2026-11-24 新增，同步新月份后必跑）：**独立实现**一套极简源文件解析（⛔ 不复用 `ops_daily.parse_monthly_file`），与该月 `ops_shop_daily` 逐格比对 19 个原子列（含 NULL 语义），再打印月度合计三档供人工对账。实测 527 行 × 19 列 = 10013 格；跑 2026-08 能复现 SPEC 记录的 265.37 / 168.46 / 96.90 万 ⇒ 证明它不是空转。另含一条覆盖断言在 `verify_ops_daily_api` 里：月报目录里有的月份，库里必须有。
 - `python -m backend.jobs.verify_ops_daily_write_api`（**89 断言**，临时库 + TestClient，2026-11-09 新增、11-10 由 77 增至 89，见 ADR-0022）：一次密码 / 令牌 / 过期 / 未配置即禁用、**本地 `.env` 配置文件读取（含改文件即时生效 / 环境变量优先 / 文件缺失 503）**、**令牌有效期 5 小时默认与 `.env` 可配（环境变量优先 / 非法值容错 / 60 秒下限 / `expires_at` 与 `ttl_seconds` 同一次求值）**、原子列白名单与派生列拒绝、`is_manual=1` 与删除墓碑、变更号单调递增与 409 乐观锁、受保护表指纹零变化、`/data` 下发 `id` 与 `revision`、新端点 `response_model` 与 OpenAPI。⚠️ 环境变量在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量），`JD_OPS_PASSWORD_FILE` 也指向临时文件，全程 ⛔ 不碰生产库与真实 `.env`。同样必须从仓库根以 `-m` 形式跑。
+- `python -m backend.jobs.verify_ops_daily_export`（**77 断言**，临时库 + TestClient + openpyxl 读回，2026-11-26 新增，ADR-0029）：`GET /api/ops-daily/export`——layout 解析（未知指标 / 重复去重 / 空组丢弃 / 超长 / 非法 JSON 全报错）、类型中文映射与未知类型回显、三段数字格式（金额 / 计数 / 百分比）、文件名、OpenAPI 参数、xlsx 响应头（media type / UTF-8 文件名 / `no-store` / `X-Export-Rows` / `X-Export-Columns`）、双层表头（固定列纵向合并 / 组名横向合并 / **单列组不写单格合并区** / 富文本单位 / 派生批注）、真数字 + 数字格式、缺失 `--` 与真实 0 分离、日期文本格式、行序 / 列序、店铺与类型筛选、空区间 ⇒ 200 仅表头、非法日期 / 倒挂 / 非法 layout ⇒ 400、缺 layout ⇒ 422、导出前后全库 sha256 一致（**只读隔离**）。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` 必须在 `import backend.*` 之前注入临时目录；openpyxl 读回须 `rich_text=True` 才能验富文本表头，⛔ 只断言文件非空。
+
+### 后端 · 刷单（补单）模块独立断言（2026-11-25 新增，ADR-0025）
+- `python -m backend.jobs.verify_brush_order`（**69 断言**，临时库 + 临时坏样本 fixture）：4 张 `brush_*` 表结构与 `order_no` 唯一 / 告警 `level` CHECK、日期与订单号归一化（Excel 序列号、串日期补年、浮点订单号）、解析边界（重复表头、合计行、空行、文件内重复）、**列名别名照常入库并落 `info` 告警**（即需求要的「单独提醒」）、付款明细交叉核对（吻合不报 / 缺组不报 / 值不等报 `error`）、非法月份目录 ⇒ `error` + 整体跳过、幂等（二次导入 `changed=0`、全表内容哈希不变、告警不累积）、`is_manual=1` 不被覆盖、墓碑（删后不复活 / 撤销后下次导入恢复）、受保护表指纹变化 ⇒ 抛错回滚、真源目录只读勾稽。⚠️ 全程临时目录建库，真源目录**只读**，⛔ 不写生产 `app.db`。
+- `python -m backend.jobs.verify_brush_order_api`（**128 断言**，TestClient；2026-11-26 加导出端点后 +1）：只读四端点契约——整组不跨页、`page_start_index`（🔴 **1 起**，越界空页返 0；分页基线用**手工推演的页表** `EXPECT_PAGES`，⛔ 再实现一遍贪心算法，否则贪心写错两边一起错）、组汇总 = 筛选范围内全量（⛔ 页内求和）、KPI 独立重算、NULL/0 分离、参数校验、`response_model`/OpenAPI、6 张受保护表 + 4 张 brush 表逐表 sha256 前后一致（**只读隔离**）。
+- `python -m backend.jobs.verify_brush_order_write_api`（**62 断言**，临时库 + 临时口令文件）：未配口令 ⇒ 503 且 `/write-status` 报 `write_enabled=False`、口令错 ⇒ 401、**ops 令牌与刷单令牌互不通用**（正反两个方向都验：受众前缀 `"jd-brush-write|"` vs `"jd-ops-daily-write|"`）、422 逐字段报错、新增行 `is_manual=1` 且紧接着重导入不被覆盖、删除 ⇒ 行消失 + 墓碑登记 + 重导入不复活 + 重复删 404、撤销墓碑 ⇒ 下次导入恢复、写后只读 `/data` 立刻可见。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` / `JD_OPS_PASSWORD_FILE` 必须在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量，事后改无效）。
+- `python -m backend.jobs.verify_brush_order_refresh`（**35 断言**，临时库 + 临时源目录）：`POST /api/brush-order/refresh` 的 `response_model` / OpenAPI 注册、源目录缺失 ⇒ `ok=false` 不 500、首次导入的 `files/rows/changed/data_through`、二次导入幂等（`changed=0` 且表内容哈希不变）、人工行不被源表覆盖、墓碑行不复活 / 撤销后恢复、进程内锁忙 ⇒ 503、非法月份目录进 `warnings`、刷新结果与只读 `/meta` 同源、6 张受保护表零变化。⚠️ 同样必须在 `import backend.*` 之前把 `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` 注入临时目录；⛔ 不碰生产库。
+- `python -m backend.jobs.verify_brush_order_export`（**50 断言**，2026-11-26 新增，ADR-0027）：按月 / 按年导出 `GET /api/brush-order/export`——`period` 解析（`YYYY-MM` / `YYYY`、月份越界、闰年 2 月）、3 个 sheet 的名称与顺序、Sheet1 序号连续 / 订单号与日期写文本 / NULL 与 0 分离 / 表尾总计、Sheet2/3 的组头 / 小计 / 总计（**小计 == 组内全量**）、店铺筛选、年边界、空期间 ⇒ 404、四种非法期间 ⇒ 400、OpenAPI 注册（`response_model` 不适用二进制流，改验参数集合）、6 张受保护表 + 4 张 brush 表前后 sha256 一致（**只读隔离**）。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` 必须在 `import backend.*` 之前注入临时目录；openpyxl 读回工作簿核对，⛔ 只断言文件非空。
+- ⚠️ 夜链环节**不在上述脚本里**：`scripts/refresh_data.py` 的刷单步骤失败只写一行 `BRUSH FAIL` 到 `logs/refresh.log`，**退出码仍由主链决定**（ADR-0025 决策 9）。排障时 ⛔ 只看退出码会以为「导入成功」，必须 grep 这行。
 
 ### 后端 · 自愈冒烟（非文件，是条命令）
 - 改完必跑：`python -c "from backend.app.main import app"`（真导入，抓 `NameError` 类导入期错误；`py_compile` 查不出）。
 
 ### 前端 · 纯函数断言（`.mjs`，已并入 `npm run verify`）
 - `npm run verify:tokens` → `verify_text_tokens.mjs`：最浅文字可读性 / 令牌单调性 / 禁手写浅灰（纯静态，**不需 8000**）。
+- `npm run verify:chat` → `verify_chat.mjs`：AI 对话纯函数层——SSE 帧切分与解析、会话历史增删（不存在 id 幂等）、上下文裁剪 `CONTEXT_MESSAGE_LIMIT`、标题生成、停止标记、模型名归一（纯静态，不需 8000）。
+- `npm run verify:delta` → `verify_compare_delta.mjs`：环比 `compareDelta` 的单位 / 方向色 / 反转 / 降级 / epsilon，`kpiValueOf`（退货率分母为 0 ⇒ `null`）。
+- `npm run verify:helpers` → `verify_structure_helpers.mjs`：结构区共用纯函数 `withBarWidth`（空表、最大值满格、原字段保留）。
+- `npm run verify:index` → `verify_check_index.mjs`：**验证脚本索引一致性**——磁盘上每个 `verify_*` 都登记在本附录、本附录与 `verification-gaps.md` 引用的脚本都还存在、标「已并入 / 未并入 `npm run verify`」的段落与 `package.json` 对得上、npm 链指向的文件没被改名。2026-11-26 加：本手册自记过两轮索引漂移（见 gaps 表 L101 那段），约定靠人记一定再漂，所以做成断言（纯静态，不需 8000）。
 - `npm run verify:month` → `verify_month_compare.mjs`：月份对比口径（需 8000 在跑）。
 - `npm run verify:agg` → `verify_agg.mjs`：聚合断言（需 8000 在跑）。
 - `npm run verify:inventory` → `verify_inventory_display.mjs`：库存/补货展示判定（矩阵表与补货工作台共用实现）。
 - `npm run verify:virtual` → `verify_virtual_list.mjs`：虚拟滚动行高映射。
 - `npm run verify:font` → `verify_font.mjs`：字号缩放令牌化（防回退）。
-- `npm run verify:ops` → `verify_ops_daily.mjs`（**293 断言**，2026-11-23 由 270 增至 293）：店铺运营页纯函数层——月度环比与符号、SVG 几何与徽章位置、刻度与线型、字典驱动列、NULL/0 显示、分批导出与 CSV BOM、请求参数拼装、`classifyOpsError()` 401/403 判定与渲染分离、`shopTypeLabel()` 已知类型中文标注 / 未知类型原样回显、`shouldCloseMetricPanel()` 浮层收起判定、`buildShopSelectOptions()` 店铺分组字典驱动 / 映射缺失降级 / 新增类型自动成组、六组业务域分组投影（colspan / 组首尾框线 / 未分类兜底 / 勾选子集）与 CSV 列序联动、**D13 默认整月自然段（`defaultMonthRange`）+ 默认店铺存在性校验降级（`resolveDefaultShop`）+ 上期跟月份走（`previousMonthRange`，含日号钳制 / 闰年 / 跨多月不重叠 / 两端月末语义一致）**、**D14 千位分隔符（屏幕 `formatValue` / CSV `formatCsvValue` 分离、去逗号后语义相等、CSV 大数值无逗号）+ 6 张 KPI 卡统一「区间」标签 + `avgDailySales` / `promoCostRatio` / `dayCountOf`（后端值优先、旧响应按 UTC 自然日降级）/ `kpiValue` / `kpiMetric` / `kpiNote` / `formatKpiTrend`（成本率百分点差）/ `kpiTrendClass`（成本率中性色）**、**ADR-0022 写操作判定层（`editableMetrics` 原子列白名单 / `diffMetrics` 差量与显式置空 / `shouldReloadForRevision` 变更号轮询与弹层延迟 / `classifyOpsWriteError` 409 双来源 / `formatOpsTokenTtl` 令牌时长回显，共 38 条）**、**快捷日期区间（`quickRangeItems` 以 `data_through` 为锚含头含尾回推 1/7/30 天、跨月/跨年/闰日边界、截止日缺失即空数组不渲染；`matchQuickRange` 按 `from`/`to` 精确匹配推导高亮 ⇒ 手改日期自动取消，⛔ 不额外记"当前选了哪个预设"这份状态）**。
+- `npm run verify:ops` → `verify_ops_daily.mjs`（**277 断言**，2026-11-26 删 CSV 拼装 24 条、加导出 layout 9 条；2026-11-24 曾由 293 降至 290）：店铺运营页纯函数层——月度环比与符号、SVG 几何与徽章位置、刻度与线型、字典驱动列、NULL/0 显示、导出 layout 与表头同源、请求参数拼装、`classifyOpsError()` 401/403 判定与渲染分离、`shopTypeLabel()` 已知类型中文标注 / 未知类型原样回显、`shouldCloseMetricPanel()` 浮层收起判定、`buildShopSelectOptions()` 店铺分组字典驱动 / 映射缺失降级 / 新增类型自动成组、六组业务域分组投影（colspan / 组首尾框线 / 未分类兜底 / 勾选子集）与导出 layout 列序联动、**D13 默认整月自然段（`defaultMonthRange`）+ 上期跟月份走（`previousMonthRange`，含日号钳制 / 闰年 / 跨多月不重叠 / 两端月末语义一致）+ D13② 默认店铺「全部店铺」= 空串（查询串不发 `shop=`）**、**D14 千位分隔符（屏幕 `formatValue` 带千分位；导出由服务端 xlsx 数字格式负责，⛔ 前端不再拼 CSV）+ 导出文件名 `opsExportFilename` 与后端同规则 + 6 张 KPI 卡统一「区间」标签 + `avgDailySales` / `promoCostRatio` / `dayCountOf`（后端值优先、旧响应按 UTC 自然日降级）/ `kpiValue` / `kpiMetric` / `kpiNote` / `formatKpiTrend`（成本率百分点差）/ `kpiTrendClass`（成本率中性色）**、**ADR-0022 写操作判定层（`editableMetrics` 原子列白名单 / `diffMetrics` 差量与显式置空 / `shouldReloadForRevision` 变更号轮询与弹层延迟 / `classifyOpsWriteError` 409 双来源 / `formatOpsTokenTtl` 令牌时长回显，共 38 条）**、**快捷日期区间（`quickRangeItems` 以 `data_through` 为锚含头含尾回推 1/7/30 天、跨月/跨年/闰日边界、截止日缺失即空数组不渲染；`matchQuickRange` 按 `from`/`to` 精确匹配推导高亮 ⇒ 手改日期自动取消，⛔ 不额外记"当前选了哪个预设"这份状态）**。
+- `npm run verify:brush` → `verify_brush_order.mjs`（**283 断言**，2026-11-25 新增；11-26 依次并入 ⑧ 吸顶层级、⑨b 刷新按钮、⑨c 导出的期间选项与弹窗结构）：刷单页纯函数层 + 结构约束——NULL/0 分离与格式化、查询串与 `page_size` 白名单、**令牌键与 ops 隔离**（`jd.brush-write-token.v1` vs ops 的键）、默认区间锚定 `data_through`、**刷新后默认区间跟随（`shouldRebaseBrushRange`：仅当旧区间恰为旧 `data_through` 单日才重定基线，用户手改过的筛选不动）**、月份高亮委托 `utils/month.monthKeyOfRange`（含「整月被数据区间裁剪」陷阱）、行序（组头/明细/汇总 + 🔴 `page_start_index` **1 起**契约：直接当 0 起会整页偏移一行，实测踩过）、流式推进单调收敛、页码折叠首尾恒显、排名柱 `total = 金额 + 佣金` 且不溢出、刻度只取 1/2/5×10^k（`niceMax` 违背自身 JSDoc 时会给出 2.3k/4.5k 这种读不动的刻度）、占比环分母只用金额、KPI 四张且**无佣金率**、`classifyBrushError` 五态（含「订单号里含 401 不误判成鉴权失效」）、⛔ 概览面板内 0 个写按钮（按 `chartPane` 切片计数）、区间控件复用 `DateRangePicker` + `show-last-day`、局部蓝只出现一处 `--color-brand: #2563eb` 且全局品牌红未动、**每个 `AppDialog` 槽都包 `.dlg-brush`**（dialog 数 == 包裹层数，否则弹层 teleport 到 body 后退回全局红）、`router.beforeEach` 遮罩名单**只查函数体内**的 `to.name === "…"`（查整个文件的同名字符串会被 routes 数组满足，漏配照样绿灯）、契约字段名不改名、**⑧ 吸顶层级：3 个 `position: sticky` 层的停靠线与 `z-index` 一律引用实测变量（⛔ 写死 px、⛔ 回退 `border-collapse: collapse`，这两条坑只有真浏览器看得出来，但回退是文本可查的）**、**⑨b 手动刷新：按钮在页头 `.hd` 内且先于告警条、唯一 `data-testid="brush-refresh-btn"`、成功胶囊 testid、视图调用 `postBrushRefresh`、`api.ts` 指向 `/brush-order/refresh`、视图使用 `shouldRebaseBrushRange`、概览面板切片内不得出现该按钮（页头共用而非面板内复制）**、**⑨c 导出（ADR-0027）：月份选项由 `availableMonths` 推（最新月在前、跨年去重成「2026 年」）、默认期间 = `data_through` 所在月/年、无数据 ⇒ 空串（按钮禁用）、文件名与后端 `filename_for` 同规则（月 `刷单数据_2026-11.xlsx` / 年 `刷单数据_2026年.xlsx` / 空串回退通用名）、导出按钮在 `.tbl-hd` 内且表格之前且全页唯一、概览面板内不得出现、视图走 `exportBrushOrderXlsx`、`api.ts` 指向 `/brush-order/export`、6 个弹窗 testid 齐备**。⛔ 判定全在 `src/modules/brushOrder.ts`，视图只渲染。
 - `npm run verify:ep` → `verify_element_plus.mjs`（**157 断言**，每多一个业务组件文件就 +3 条，数字随文件数走）：Element Plus 收敛层静态检查——业务组件不直写 `el-*` 标签 / 不直引或自定义 `--el-*` 变量、收敛层 7 个组件齐备、每个用到的 EP 组件（含 D9 的 `el-option-group`）均已注册且引入样式。
 
 ### 前端 · 真浏览器视觉回归（⛔ 未并入 `npm run verify`）
 - `verify_visual_font.mjs`：字号缩放全链路 + localStorage 持久化。需 `npm run dev` 在 5173 跑 + `npm install --no-save playwright`（系统 Edge channel），再 `node verify_visual_font.mjs`；截图落 `.scratch/font-scale/`。
 - `verify_inventory_refresh.mjs`：库存页「手动刷新」按钮的端到端回归（**22 项**：隔离双前置 / **刷新前库内 >1 天（防假绿）** / 按钮位置 / 配色 / 禁用与旋转 / 状态胶囊 / 真的发出 POST 且 200 / **请求带 apply=true** / **胶囊显示删除概要** / **旧日期已从库中消失** / **生产源目录未被触碰** / 数据重拉 / 补货 Tab 同效）。需**独立测试后端在 8013** + `npm install --no-save playwright`（系统 Edge channel）+ `JD_DB_PATH` / `JD_DATA_DIR` 指向临时目录隔离写库与缩略图。⛔ **2026-11-26 起（ADR-0028）刷新按钮固定带 `apply=true`，点一下会真删旧快照源文件与入库行** ⇒ 隔离必须**同时**覆盖 `JD_INVENTORY_DIR`（源目录）与 `JD_DB_PATH`（库），缺一即可能删生产数据；脚本已内置「源目录 + 库路径都不是生产路径」的双前置断言（拿不到即中止，不点按钮）。⛔ 它会真触发摄入，⛔ 不可对生产库跑。脚本自身头部有运行前提说明，未接入 `npm run verify` 是因为需要额外依赖与独立端口。
+- `verify_brush_refresh.mjs`：刷单页「刷新数据」按钮的端到端回归（按钮在页头 `.meta` 右侧同行 / 描边蓝 / 运行中禁用与旋转 / 成功胶囊 / 真的发出 POST 且 200 / 重拉 `/meta` / 表格仍有数据且「数据截至」有效 / 概览 Tab 共用同一按钮且可再次刷新）。需**独立测试后端在 8013** + `npm install --no-save playwright`（系统 Edge channel）+ `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` 指向临时目录（⛔ 会真触发刷单摄入，⛔ 不可对生产库跑）；截图落 `.scratch/shuadan/shots/`。脚本自身头部有运行前提说明，未接入 `npm run verify` 是因为需要额外依赖与独立端口。
+- `verify_brush_sticky.mjs`：刷单明细表吸顶回归（表头/组名行停靠线 == 工具条与 `.main` padding 的**实测值**、换组后旧组名不残留、字号缩放与窄屏换行自动跟随、`border-collapse` 必须是 separate、概览视图工具条同样贴合不留缝）。需 8000 在跑（走 `frontend/dist`，改完先 `npm run build`）+ `npm install --no-save --no-package-lock playwright`，再 `node verify_brush_sticky.mjs`；截图落 `.scratch/shuadan/shots/`。只读页面，不写库。
+- `verify_brush_cols.mjs`：刷单明细表列结构与列宽回归（「合计」列存在且 == 金额 + 佣金、明细行与汇总行同口径、每行单元格数 == 表头列数（加列时 colspan 最易漏）、富余空间不被店铺列独吞、字号 1.3 与 840 窄屏下订单号完整且表格不顶穿卡片边框、订单号比正文更大更深）。需 8000 在跑 + playwright（同上）；截图落 `.scratch/shuadan/shots/cols-*.png`。只读页面，不写库。
+- `verify_brush_export.mjs`（2026-11-26 新增，ADR-0027）：刷单明细导出端到端——导出按钮可点、弹窗默认「最新月 · 全部店铺」、点击真的触发下载且文件名 `刷单数据_2026-11.xlsx`、成功 toast、重开弹窗回到默认值、切「按年」+ 下拉选单店后文件名 `刷单数据_2026年.xlsx`、控制台零 error、按钮视觉契约（28px / 白底蓝字 / 浅蓝描边 / 悬停淡蓝填充）。需**独立测试后端在 8013** + 隔离库（先跑 `.scratch/shuadan/seed_export_browser_db.py` 造跨月/跨年样本）+ `npm install --no-save --no-package-lock playwright`；下载的 xlsx 内容用 `.scratch/shuadan/check_downloaded_xlsx.py` 逐格核对（3 sheet / 组小计 / NULL 留白），⛔ 只看下载成功。只读页面，不写库；截图与下载落 `.scratch/shuadan/shots/`。
 
 ### 已删除（勿引用）
 - `verify_all.py`、`verify_promo_*`：`78eb10f` 删除。

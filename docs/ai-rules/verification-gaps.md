@@ -74,6 +74,8 @@
 | 跨浏览器布局炸弹 | 三条件同现 Edge/Chrome 不一致 | 仅手册 | 无 | 难自动化 | 维持 |
 | MonthCompareTable 口径 | `rangeMap` / `target=min` / 不反向延长 | 已覆盖 | `verify_month_compare.mjs` | 已自动化 | 维持 |
 | 真浏览器实测要点 | Edge+CDP，非 agent-browser Chromium | 部分覆盖 | `verify_visual_font.mjs` 部分覆盖 | 可建 | 系统化成真浏览器套件 |
+| 吸顶停靠线写死 px / `collapse` 掉表头底线 | 工具条换行或字号放大就露缝压字；collapse 下底线留在原位像「表头没边」 | 已覆盖 | `verify_brush_order.mjs` ⑧（源码文本，进闸门）+ `verify_brush_sticky.mjs`（屏幕几何 + 截图） | 已自动化 | 新增吸顶层时同步加断言 |
+| 层叠可见性断言写成假绿 | 拿 `querySelector` 首个匹配当「眼睛看到的」、屏幕 rect 与 CSS `top` 值混用 ⇒ 断言绿、屏幕上旧组名还叠着 | 已覆盖 | `verify_brush_sticky.mjs` 用 `elementFromPoint` 取证，`top`（rect）与 `topCss`（CSS 值）分开命名 | 难自动化 | 作为写断言的规范，review 时执行 |
 
 ## §6 不可逆动作最小安全流程
 
@@ -102,17 +104,53 @@
 
 | 脚本 | 守住的禁令 | 覆盖状态 | 是否进闸门 |
 |---|---|---|---|
-| `backend/jobs/verify_ops_daily.py`（48 断言） | §1 数据真相（受保护表指纹/回滚）、§2 SSOT（19 原子 + 5 派生不落库）、§3 验证铁律 | 已覆盖 | ⛔ 手动跑（临时库，不接 CI） |
-| `backend/jobs/verify_ops_daily_api.py`（59 断言） | §3 真发请求 / `response_model` / 只读隔离、§2 字典驱动（`shop_types` 取自库内 `DISTINCT`、`shop_type_by_shop` 与库内 `GROUP BY shop` 独立重算一致、默认页大小 50） | 已覆盖 | ⛔ 手动跑（TestClient） |
-| `frontend/verify_ops_daily.mjs`（146 断言） | §3 判定与渲染分离（`classifyOpsError` / `shopTypeLabel`）、§5 最浅文字与字号令牌化（配合 `verify:font`） | 已覆盖 | ✅ `npm run verify:ops` |
-| `frontend/verify_element_plus.mjs`（151 断言） | §2 SSOT（第三方 `--el-*` 单向映射到本项目令牌、业务层不直写 `el-*`），ADR-0020 决策二 | 已覆盖 | ✅ `npm run verify:ep` |
+| `backend/jobs/verify_ops_daily.py` | §1 数据真相（受保护表指纹/回滚）、§2 SSOT（19 原子 + 5 派生不落库）、§3 验证铁律 | 已覆盖 | ⛔ 手动跑（临时库，不接 CI） |
+| `backend/jobs/verify_ops_daily_api.py` | §3 真发请求 / `response_model` / 只读隔离、§2 字典驱动（`shop_types` 取自库内 `DISTINCT`、`shop_type_by_shop` 与库内 `GROUP BY shop` 独立重算一致、默认页大小 50） | 已覆盖 | ⛔ 手动跑（TestClient） |
+| `frontend/verify_ops_daily.mjs` | §3 判定与渲染分离（`classifyOpsError` / `shopTypeLabel`）、§5 最浅文字与字号令牌化（配合 `verify:font`） | 已覆盖 | ✅ `npm run verify:ops` |
+| `frontend/verify_element_plus.mjs` | §2 SSOT（第三方 `--el-*` 单向映射到本项目令牌、业务层不直写 `el-*`），ADR-0020 决策二 | 已覆盖 | ✅ `npm run verify:ep` |
 | `frontend/verify_inventory_refresh.mjs`（真浏览器 E2E） | §3「grep dist 不证明浏览器生效」 | 部分覆盖 | ⛔ 未接入：需 playwright + 8013 独立后端 + 临时 DB；文件头已注明运行前提 |
 
-**仍未闭合的缺口**（不因本次登记而消除）：`verify_inventory_refresh.mjs` 是唯一需要额外依赖与独立端口的真浏览器脚本，`§3` 那行「部分覆盖」维持不变；把真浏览器套件系统纳入 CI 仍是 §3 / §5 里标注「可建」的待办。
+### 2026-11-25 新增（刷单模块，ADR-0025）
+
+| 脚本 | 守住的禁令 | 覆盖状态 | 是否进闸门 |
+|---|---|---|---|
+| `backend/jobs/verify_brush_order.py` | §1 数据真相（交叉核对勾稽、幂等 `changed=0`、受保护表指纹回滚）、§2 SSOT（`order_no` 作行身份、列名别名映射表唯一）、§3 独立 `__main__` + 自制断言 | 已覆盖 | ⛔ 手动跑（临时库 + 临时坏样本） |
+| `backend/jobs/verify_brush_order_api.py` | §3 真发请求 / `response_model` / 只读隔离、§1「组汇总 = 筛选范围内全量，⛔ 页内求和」、`page_start_index` 1 起契约 | 已覆盖 | ⛔ 手动跑（TestClient） |
+| `backend/jobs/verify_brush_order_write_api.py` | §6 不可逆动作（删除 ⇒ 墓碑 + 重导入不复活）、令牌受众隔离（ops 与刷单互不通用）、未配口令 ⇒ 503 | 已覆盖 | ⛔ 手动跑（临时库 + 临时口令文件） |
+| `frontend/verify_brush_order.mjs` | §3 判定与渲染分离、§5 字号/令牌闸门配合 `verify:font`、概览面板 0 写按钮、`.dlg-brush` 包裹层计数、遮罩名单只查守卫函数体、**⑧ 吸顶层级与边框模型**（停靠线引用实测变量、⛔ `top: 0` 硬编码、⛔ 回退 `collapse`）、**⑨c 导出**（月份/年份选项同源 `availableMonths`、默认期间 = `data_through`、文件名前后端同规则、导出按钮位置与唯一性、`api.ts` 指向、弹窗 testid） | 已覆盖 | ✅ `npm run verify:brush` |
+
+### 2026-11-26 新增（刷单吸顶 + 索引自检 + 手动刷新）
+
+| 脚本 | 守住的禁令 | 覆盖状态 | 是否进闸门 |
+|---|---|---|---|
+| `frontend/verify_brush_sticky.mjs` | §3「grep dist 不证明浏览器生效」、§5 吸顶停靠线 == 工具条 / 表头 / `.main` padding 的**实测值**、层级不打架 | 已覆盖 | ⛔ 未接入：需 playwright + 8000 在跑。**可回退的文本子集已并进 `verify_brush_order.mjs` ⑧ 进闸门**，本脚本负责屏幕几何与截图 |
+| `frontend/verify_check_index.mjs` | 本表「维护约定」第 1 条（新脚本必须双登记）、附录 B / 本表引用的脚本存在性、`package.json` 与「已并入 / 未并入」声明一致 | 已覆盖 | ✅ `npm run verify:index` |
+| `backend/jobs/verify_brush_order_refresh.py` | §1 数据真相（刷新后人工行 / 墓碑 / 6 张受保护表不变）、§3 真发请求 / `response_model` / 幂等（二次 `changed=0`） | 已覆盖 | ⛔ 手动跑（临时库 + 临时源目录） |
+| `frontend/verify_brush_refresh.mjs` | §3「grep dist 不证明浏览器生效」、刷新按钮渲染 / 点击真发 POST / 运行中禁用 / `/meta` 重拉 | 部分覆盖 | ⛔ 未接入：需 playwright + 8013 独立后端 + 临时 DB（会真触发摄入）；文件头已注明运行前提 |
+
+### 2026-11-26 新增（刷单导出，ADR-0027）
+
+| 脚本 | 守住的禁令 | 覆盖状态 | 是否进闸门 |
+|---|---|---|---|
+| `backend/jobs/verify_brush_order_export.py` | §1 数据真相（导出 = 此刻快照：组小计 == 组内全量、NULL 与 0 分离、只读隔离前后 sha256 一致）、§3 真发请求 / 参数校验 / OpenAPI | 已覆盖 | ⛔ 手动跑（临时库 + openpyxl 读回核对，⛔ 只看文件非空） |
+| `frontend/verify_brush_export.mjs` | §3「grep dist 不证明浏览器生效」、导出弹窗默认值 / 真下载 / 文件名前后端同规则 / 重开重置 / 控制台零 error / 描边蓝视觉契约（28px · 白底蓝字 · 悬停淡蓝） | 部分覆盖 | ⛔ 未接入：需 playwright + 8013 隔离库（先跑 `.scratch/shuadan/seed_export_browser_db.py`）；xlsx 内容由 `.scratch/shuadan/check_downloaded_xlsx.py` 逐格核对 |
+
+### 2026-11-26 新增（运营导出，ADR-0029）
+
+| 脚本 | 守住的禁令 | 覆盖状态 | 是否进闸门 |
+|---|---|---|---|
+| `backend/jobs/verify_ops_daily_export.py` | §1 数据真相（导出与库内同口径：真数字 / NULL 写 `--` / 真实 0 保留 / 只读隔离前后 sha256 一致）、§2 SSOT（layout 列序由前端下发、后端字典补名称单位公式）、§3 真发请求 / 参数校验 / OpenAPI / openpyxl 读回结构而非只看文件非空 | 已覆盖 | ⛔ 手动跑（临时库 + openpyxl `rich_text=True` 读回核对） |
+| `frontend/verify_ops_daily.mjs` | §3 判定与渲染分离、导出 layout 与表头同一份分组投影（组序 / 列序 / 空组不下发 / 长度上限）、文件名前后端同规则 | 已覆盖 | ✅ `npm run verify:ops` |
+
+**仍未闭合的缺口**（不因上述登记而消除）：
+
+真浏览器脚本都需要 `npm install --no-save --no-package-lock playwright`（系统 Edge channel）才能跑：`verify_inventory_refresh.mjs` 与 `verify_brush_refresh.mjs` 另需独立端口 8013 + 临时 DB（两者都会真触发摄入），`verify_brush_sticky.mjs` 只需生产服务在 8000 跑且页面只读；`verify_brush_export.mjs` 也需 8013，但只用隔离样本库、**只读页面与导出**（不写库），下载的 xlsx 由 `.scratch/shuadan/check_downloaded_xlsx.py` 再核对一遍。把真浏览器套件系统纳入 CI 仍是 §3 / §5 里标注「可建」的待办。
+✅ 2026-11-26 更新：本段原写「`verify_inventory_refresh.mjs` 是唯一需要额外依赖的真浏览器脚本」、刷单页「**连真浏览器脚本都没有**」——两句都已被 `verify_brush_sticky.mjs` 推翻，按"与代码不符以代码为准"修正。吸顶这类**纯几何**回归的可回退子集（边框模型、停靠线是否引用实测变量）已搬进 `verify_brush_order.mjs` ⑧，这样 ⛔ 出现"只有手动跑脚本才拦得住"的盲区。同日新增的 `verify_brush_refresh.mjs` 负责刷单页刷新按钮的端到端，`verify:brush` 里只保留可回退的结构子集（⑨b）。同日导出（ADR-0027）同口径：`verify:brush` ⑨c 锁结构，`verify_brush_export.mjs` 负责真下载，xlsx 内容由隔离库脚本逐格核对。
 
 ## 维护约定
 
-- **新增检查脚本时，同时更新 `README.md` 附录 B 与本表**（2026-11-08 补：此前两者都没登记 ops-daily / EP 的 5 道检查，索引漂移了一轮才被审查发现）。
+- **新增检查脚本时，同时更新 `README.md` 附录 B 与本表**（2026-11-08 补：此前两者都没登记 ops-daily / EP 的 5 道检查，索引漂移了一轮才被审查发现）。⚠️ 2026-11-26 起这条由 `frontend/verify_check_index.mjs`（`npm run verify:index`）把关：附录 B 与磁盘清单双向核对 + 「已并入 / 未并入 npm run verify」与 `package.json` 对账。
+- **本表 ⛔ 抄录断言条数**（2026-11-26 改）：条数以脚本自带的「合计：PASS n」为准。此前本表 3 行的数字（59 / 146 / 151）已与 `README.md` 附录 B（63 / 290 / 157）不一致——抄来的数一定过期，留着只会在红海里添噪音。
 - 新增禁令时，先在 `README.md` 正文写约束，再在本表加一行；自问"能否变脚本"，能则排入上面的优先级。
 - 某条禁令的检查做成并稳定后，把 `README.md` 正文该条标记为"已由 `<脚本>` 自动化，见验证-gaps 表"，正文收敛为引用。
 - 本表与 `README.md` 附录 B 任一与代码不符，以代码为准并顺手修正。

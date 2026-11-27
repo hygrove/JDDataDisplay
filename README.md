@@ -5,7 +5,7 @@
 > 完整使用说明（页面功能逐项、接口清单、维护注意事项、变更记录）见 **[说明文档.md](说明文档.md)**；
 > 新机器从零跑通见 `docs/异地克隆部署指南.md`，SQLite 层设计见 `docs/数据库迁移与架构教学.md`。
 
-## 功能一览（当前模块：POP 单品明细）
+## 功能一览（模块：POP 单品明细 · 库存管理 · 店铺运营数据 · 刷单数据）
 
 - 左右布局：左侧模块导航 + 店铺切换，右侧主业务区
 - 日期区间选择（近一周 / 当月 / 上月 / 月份网格四种快捷方式，默认最新一天）、SPU 号或商品名搜索
@@ -21,7 +21,10 @@
   - **补货导出搬到后端**（ADR-0008）：xlsx 由 openpyxl 生成，**内嵌商品图缩略图**（SheetJS 做不到）；一个工作簿含城市 sheet + SKU sheet，与页面共用同一套装配逻辑（所见即所得）
   - **ERP 编码独立成表** `erp_map`（ADR-0009）：与库存快照解耦，源表损坏时跳过写入而非覆盖好数据；未登记显示「--」而非 0
   - 结构分布卡：SKU 覆盖 / 上下柜 / 三级类目 / 销售员四维度（带店铺拆分）；库存 SKU 图片按 SKU 取图（与 POP 的 SPU 取图链路独立）
-- 手动刷新：前端按钮触发后端重跑批处理（服务无关，服务未启动也能跑批）
+- 店铺运营数据（`/ops-daily`，独立页）：月报 JSON 入库后的店铺日粒度台账（`ops_shop_daily`），指标由字典驱动（含 5 个派生指标）；六组业务域双层表头矩阵 + KPI 均值卡（`day_count` 口径）+ 月度趋势；快捷区间（最新一天 / 近 7 天 / 近 30 天，锚定数据最新日）；增删改需一次密码换短期令牌（多端同步、按版本号乐观锁）；**导出 xlsx**（服务端生成，表头/千分位/派生公式与页面同构，ADR-0029）
+- 刷单数据（`/brush-order`，独立页）：`ResourceData/刷单数据表/yyyy-mm/*.xlsx` 的手工补单台账，只取 日期 / 店铺 / 订单号 / 金额 / 佣金 五列；订单号**全局唯一**作行身份，按店铺分组、组不跨页；人工新增 / 删除（硬删 + 墓碑登记，下次导入不复活，可撤销）/ 手动刷新；**导出 3-sheet xlsx**（全部数据 + 按日期分类 + 按店铺分类，带小计与总计，ADR-0025 / 0027）
+- 工作区清理（`clean_workspace.bat`）：双击进入交互菜单（预览 / 真删 / 只轮日志），只删白名单内的可再生产物，红线区（`ResourceData` / `app.db` / `frontend/dist` / `.git` 等）绝对保护；夜链自动轮转 `logs/*.log`（保留 7 天，ADR-0026）
+- 手动刷新：前端按钮触发后端重跑批处理（服务无关，服务未启动也能跑批；刷单页另有只重读刷单目录的独立刷新）
 
 > **关于推广指标**：推广费/推广成交金额/ROI/推广占比来自各店铺的 `推广数据_*.csv`（京准通报表），由批处理按 (店铺, 日期, SPU) 左连接补充到明细长表；明细表本身不含这些列。若某 SPU 在推广 csv 中无对应记录，则相关指标展示 `--`。
 
@@ -41,8 +44,18 @@ JDDataDisplay/
 │   ├── requirements.txt
 │   ├── app/
 │   │   ├── main.py            # FastAPI：静态托管 + SPA 回退（no-store）+ 图片挂载
-│   │   ├── api.py             # /api 路由（DB 直查，ADR-0012）+ 分页/过滤/排序 + xlsx 导出
+│   │   ├── api.py             # POP /api 路由（DB 直查，ADR-0012）+ 分页/过滤/排序 + xlsx 导出
 │   │   ├── analysis.py        # 单品分析：节假日口径、工作日/节假日对比、洞察文案
+│   │   ├── inventory_api.py / inventory_refresh.py / restock_export.py
+│   │   │                      # 库存：矩阵/预警/补货查询、快照刷新、补货 xlsx（ADR-0008/0015/0021）
+│   │   ├── ops_daily_api.py / ops_daily_write_api.py / ops_daily_export.py
+│   │   │                      # 店铺运营数据：只读查询 / 口令+令牌写库 / xlsx 导出（ADR-0022/0029）
+│   │   ├── brush_order_api.py / brush_order_write_api.py
+│   │   │                      # 刷单：只读查询 / 口令+令牌写库（ADR-0025）
+│   │   ├── brush_order_refresh.py / brush_order_export.py
+│   │   │                      # 刷单：只重读源目录的刷新 / 3-sheet xlsx 导出（ADR-0027）
+│   │   ├── chat_api.py / chat_service.py / chat_tools.py / chat_export.py
+│   │   │                      # AI 助手：预定义查询工具 + 服务端装配（ADR-0016/0017/0018）
 │   │   └── data/              # 运行时产物（app.db / images / status.json，非源码）
 │   └── jobs/                  # 批处理（ETL 层）
 │       ├── config.py          # 路径/重试/参数，全环境变量可覆盖
@@ -52,6 +65,14 @@ JDDataDisplay/
 │       ├── run_batch.py       # 批处理入口（重试逻辑保留，默认关闭）
 │       ├── db.py              # SQLite 持久化层（长表 + 源文件哈希增量追踪）
 │       ├── make_thumbs.py     # SPU 图片多尺寸缩略图（AVIF + WebP）
+│       ├── inventory.py / inventory_metrics.py / inventory_retention.py
+│       │                      # 库存摄入 / 指标白名单投影 / 快照淘汰（ADR-0015）
+│       ├── alert_rules.py / erp_map.py / inv_pics.py
+│       │                      # 预警与补货纯函数 / ERP 映射表 / 库存 SKU 图片索引
+│       ├── ops_daily.py       # 店铺运营数据：月报解析入库 + 增删改查 CLI（ADR-0019/0022）
+│       ├── brush_order.py     # 刷单台账：解析 / 幂等导入 / 墓碑（ADR-0025）
+│       ├── workspace_cleanup.py  # 工作区清理与日志轮转，白名单 + 红线保护（ADR-0026）
+│       ├── verify_*.py        # 只读/临时库验收脚本（各模块契约与数据真相断言）
 │       └── sources/
 │           ├── base.py        # Source 协议 + 统一长表列 LONG_COLUMNS
 │           ├── excel_source.py  # Excel 源（清洗后写入 SQLite）
@@ -71,14 +92,22 @@ JDDataDisplay/
 │   │   ├── components/
 │   │   │   ├── GenericTable.vue        # 虚拟滚动表格（滚动到底自动加载下一页）
 │   │   │   ├── GenericChart.vue        # ECharts 按需引入封装
-│   │   │   ├── DateRangePicker.vue     # 统计区间选择器（模块页 / 单品页共用）
+│   │   │   ├── DateRangePicker.vue     # 统计区间选择器（模块页 / 单品页 / 运营页 / 刷单页共用）
 │   │   │   ├── MetricConfigPanel.vue   # ⚙ 指标配置面板
-│   │   │   └── MonthCompareTable.vue   # 月份对比（多月份横排 + 点击展开时间轴）
+│   │   │   ├── MonthCompareTable.vue   # 月份对比（多月份横排 + 点击展开时间轴）
+│   │   │   ├── OpsDailyEditor.vue / OpsQuickRanges.vue
+│   │   │   │                           # 运营数据：行内增删改编辑器 / 快捷区间胶囊
+│   │   │   ├── inventory/              # 库存：预警条 / 矩阵表 / 补货面板 / 分布卡
+│   │   │   ├── brush/                  # 刷单：概览图表
+│   │   │   ├── ui/                     # 通用控件（AppDialog / AppSelect / toast 等）
+│   │   │   └── chat/                   # AI 助手对话组件
 │   │   └── views/
 │   │       ├── ModuleView.vue          # 通用模块页（单日卡片 ↔ 区间矩阵）
-│   │       └── SpuAnalysisView.vue     # 单品分析页（趋势/工作日节假日/月份对比/洞察）
-│   ├── verify_month_compare.mjs         # 回归：月份对比纯逻辑
-│   ├── verify_agg.mjs                   # 回归：前后端聚合口径一致性
+│   │       ├── SpuAnalysisView.vue     # 单品分析页（趋势/工作日节假日/月份对比/洞察）
+│   │       ├── InventoryView.vue       # 库存管理页（矩阵 / 预警 / 补货）
+│   │       ├── OpsDailyView.vue        # 店铺运营数据页（矩阵 / KPI / 编辑 / 导出）
+│   │       └── BrushOrderView.vue      # 刷单数据页（明细 / 概览 / 编辑 / 导出）
+│   ├── verify_*.mjs                     # 回归脚本（npm run verify 串联；纯静态的可在无服务时跑）
 │   └── dist/ / node_modules/            # 构建产物与依赖（不入库）
 ├── scripts/
 │   ├── 启动服务.pyw         # 双击启动：托盘图标 + 无黑框（日常使用推荐入口）
@@ -134,6 +163,10 @@ uv pip install -r backend/requirements.txt   # 替代 pip install
 - 结果（成功/失败、耗时、尝试次数）写入 `status.json`。
 - 数据源路径可用环境变量覆盖：`POP_SOURCE_DIR`、`JD_DATA_DIR`、`JD_DB_PATH`。
 
+> **另外两条数据链不是 run_batch 主链**：
+> - **刷单台账**（`ResourceData/刷单数据表/yyyy-mm/`）：夜链由 `scripts/refresh_data.py` 的附加环节增量导入（失败只记 `BRUSH FAIL`，不拖垮主链；`--no-brush` 可跳过）。手动：`.venv\Scripts\python.exe -m backend.jobs.brush_order import`。
+> - **店铺运营月报**（`ResourceData/店铺日常运营数据/`）：需显式导入，`run_batch` 不碰它。`.venv\Scripts\python.exe -m backend.jobs.ops_daily import`（幂等；先落前置指纹、自动备份 app.db、核对受保护表零变化；只导某月加 `--months 2026-11`）。
+
 ### 3. 启动后端
 
 **日常使用（Windows，推荐）**：双击 `scripts/启动服务.pyw` —— 无黑框、托盘图标右键「打开面板 / 退出」、单实例防重复。
@@ -173,18 +206,30 @@ npm run build      # 产物在 frontend/dist
 
 ```bash
 cd frontend
-npm run verify            # 跑四份回归脚本（tokens → month → agg → inventory）
-npm run verify:tokens     # 设计令牌静态闸门：阶梯单调性 + 对比度下限 + 禁手写浅灰 + 禁文字令牌当边框（纯静态，不需服务）
-npm run verify:month      # 月份对比纯逻辑（天数/闰年/跨月/对齐/排序），无需服务
-npm run verify:inventory  # 库存展示判定纯函数（商品图降级链 / 缺值显示 / ERP 占位），无需服务
+npm run verify            # 串联全部静态回归（tokens / month / agg / inventory / virtual / ops / brush / index …）
+npm run verify:index      # 索引一致性：磁盘 verify_* ↔ 手册登记 ↔ package.json 闸门，三者不许漂移
+npm run verify:tokens     # 设计令牌静态闸门（纯静态，不需服务）
+npm run verify:brush      # 刷单页纯逻辑（分组分页 / KPI / 期间推导），无需服务
 npm run verify:agg        # 前后端聚合口径一致性，需服务已启动在 8000
 ```
+
+⚠️ 真浏览器验收脚本（`verify_brush_sticky.mjs` / `verify_brush_cols.mjs` / `verify_brush_export.mjs`）**不在** `npm run verify` 链里：它们需要 8000 在跑 + playwright，按 `docs/ai-rules/README.md` 附录 B 的说明单独执行。
 
 后端单测（stdlib unittest，零新依赖；**必须在 `backend/` 目录跑**）：
 
 ```bash
 cd backend
 ..\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+后端契约/数据真相验收（各自用临时库或只读方式，生产库零写入）：
+
+```bash
+.venv\Scripts\python.exe -m backend.jobs.verify_brush_order          # 解析 / 幂等 / 墓碑（69 断言）
+.venv\Scripts\python.exe -m backend.jobs.verify_brush_order_api      # 只读四端点契约（128 断言）
+.venv\Scripts\python.exe -m backend.jobs.verify_brush_order_write_api # 写端点 + 令牌受众（62 断言）
+.venv\Scripts\python.exe -m backend.jobs.verify_ops_daily_export     # 导出 xlsx 结构/数值（77 断言）
+.venv\Scripts\python.exe -m backend.jobs.verify_ops_daily_api        # 运营数据接口契约（基线从库内现取）
 ```
 
 ## 数据格式
@@ -216,6 +261,14 @@ cd backend
 | `POST /api/module/{id}/export` | 导出当前筛选条件下全量数据为 xlsx（前端「导出数据」按钮） |
 | `GET /api/status` | 批处理状态 |
 | `POST /api/refresh` | 手动重跑批处理（前端「手动刷新」按钮；先摄入 SQLite） |
+| `GET /api/ops-daily/{meta,data,summary,shops}` | 运营数据：指标字典 / 分页明细 / 月度趋势与 KPI / 店铺聚合（只读） |
+| `GET /api/ops-daily/export` | 导出筛选区间全量 xlsx（表头/千分位/派生公式与页面同构，ADR-0029） |
+| `POST /api/ops-daily/auth` + `POST/PUT/DELETE /api/ops-daily/rows[/{id}]` | 写操作：一次密码换短期令牌（受众 `jd-ops-daily-write\|`），版本号乐观锁多端同步 |
+| `GET /api/brush-order/{meta,data,shops,warnings}` | 刷单：元信息 / 分页明细（组不跨页）/ 概览聚合 / 导入告警（只读） |
+| `GET /api/brush-order/export` | 导出 3-sheet xlsx（全部 / 按日期 / 按店铺，带小计总计；`period=YYYY-MM\|YYYY`） |
+| `POST /api/brush-order/auth` + `POST/DELETE /api/brush-order/rows…` + `DELETE /api/brush-order/tombstones/{order_no}` | 写操作：令牌受众 `jd-brush-write\|`，与 ops 令牌互不通用 |
+| `POST /api/brush-order/refresh` | 只重读刷单源目录并幂等导入（不碰 POP / 库存链路） |
+| `GET/PUT /api/inventory/{meta,rows,alerts,restock,distributions}` + `POST /api/inventory/restock/export` | 库存矩阵 / 预警 / 补货 / 分布与补货 xlsx 导出 |
 
 ## 如何添加一个新模块（配置驱动，不写重复页面）
 
@@ -228,8 +281,9 @@ cd backend
 
 ## 定时任务与重试
 
-- **Windows 计划任务**：推荐直接双击 `scripts/install_tasks.bat` 自动注册（脚本按自身位置推导路径，改名/迁移后无需改）；如需手动命令，把下面命令里的 `<项目根目录>` 替换成你的实际项目路径即可：`schtasks /create /tn "JD数据批处理" /tr "\"<项目根目录>\.venv\Scripts\python.exe\" \"<项目根目录>\backend\jobs\run_batch.py\"" /sc daily /st 20:15`
-- **Linux cron**：`0 6 * * * /path/.venv/bin/python /path/backend/jobs/run_batch.py`
+- **Windows 计划任务**：推荐直接双击 `scripts/install_tasks.bat` 自动注册（脚本按自身位置推导路径，改名/迁移后无需改）。任务实际执行 `scripts/refresh_daily.ps1`（薄启动器），由它转调 `scripts/refresh_data.py`：跑批 → 刷单附加导入 → 通知服务 → 日志轮转。**计划任务跑的是工作区代码，不是某个 commit**——半成品不要过夜。
+- **Linux cron**：`0 6 * * * /path/.venv/bin/python /path/scripts/refresh_data.py`
+- **刷新链环节**：主链 `run_batch` 失败 ⇒ 整链失败（退出码 1）；刷单导入与日志轮转是**附加环节**，失败只记 `BRUSH FAIL` / `CLEAN FAIL` 日志、不改退出码（可用 `--no-brush` / `--no-clean` 跳过）。运营月报**不在**夜链里，新增月份后需手动 `python -m backend.jobs.ops_daily import`。
 - **重试机制**：指数退避（2s → 4s → 8s），最多 3 次。**功能保留、默认关闭**（上游源数据本身出错时重试几乎必然再次失败，不如让失败立刻暴露），开启方式：
   ```
   set BATCH_RETRY_ENABLED=true

@@ -1,6 +1,6 @@
 # ADR-0023 · ops-daily KPI 均值卡：day_count 契约与千分位展示/导出分离
 
-- 状态：已接受（2026-11-09，用户「动手」拍板）
+- 状态：已接受（2026-11-09，用户「动手」拍板）；**D3 的「CSV 导出」已被 ADR-0029（2026-11-26）取代**——导出改为服务端 xlsx，前端不再拼 CSV
 - 影响范围：`backend/app/ops_daily_api.py`、`frontend/src/modules/opsDaily.ts`、`OpsDailyView.vue`、`frontend/src/style.css`
 - 关联：SPEC v1.10 §18、工单 `14-kpi-avg-cards.md`、静态预览 `preview/ops_daily_ui/核心指标_新增均值卡_方案预览.html`
 
@@ -19,7 +19,7 @@
 ### D1 · 新指标不进字典，只在 KPI 卡层派生
 
 `avg_sales_per_day = SUM(sales_amount) / day_count`、`promo_cost_ratio = SUM(promo_cost) / SUM(sales_amount)`。
-⛔ 不新增 `ops_metric_dict` 行、不进表格列、不进 CSV 列序 —— 字典是「列与公式的唯一来源」，KPI 卡专用的两项不属于表格列。
+⛔ 不新增 `ops_metric_dict` 行、不进表格列、不进导出列序 —— 字典是「列与公式的唯一来源」，KPI 卡专用的两项不属于表格列。
 
 `promo_cost_ratio` 用**加权 SUM/SUM**，与 `_summary_exprs()` 一致；⛔ 不做「逐日占比再取平均」（小额日会拉高均值，且与 ROI / 转化率卡口径不一致）。字典里已有 `jd_union_commission_rate`，与之无关，勿混。
 
@@ -29,16 +29,21 @@
 - 前端 `dayCountOf()` **优先用后端值，旧响应缺失时按 UTC 自然日降级**。理由：托盘服务不热重载，后端发版后 8000 可能仍是旧进程；没有降级就会在重启前把日均算成 `--`。
 - 当前 17 店 × 8~10 月每天有数据，两种算法恰好一致；但那是数据完整性、不是逻辑保证，缺天时以后端值为准。
 
-### D3 · 展示带千分位、CSV 保持纯数值
+### D3 · 展示带千分位（CSV 部分已被 ADR-0029 取代）
+
+> 2026-11-26 更新：导出已改为服务端 xlsx（ADR-0029），前端不再生成 CSV。
+> 下表保留的是**当时的决策记录**；现在导出由 Excel 数字格式负责千分位显示，
+> 底层仍是可计算的数字。`formatValue()` 继续用于表格与 KPI 卡。
 
 | 用途 | 函数 | 输出示例 |
 |---|---|---|
-| 表格 / KPI 卡 | `formatValue()` = `formatCsvValue()` + `groupThousands()` | `326,306.97` / `40,883` |
-| CSV 导出 | `formatCsvValue()` | `326306.97` / `40883` |
+| 表格 / KPI 卡 | `formatValue()`（内部基线 + `groupThousands()`） | `326,306.97` / `40,883` |
+| ~~CSV 导出~~（已删除） | ~~`formatCsvValue()`~~ | 由服务端 xlsx 取代 |
 
 - ⛔ 不用 `Intl.NumberFormat`：它会按宿主 locale 改变小数分隔符。
-- 契约变更：原「表格与 CSV 逐字一致」→ **「数值语义一致、文本表示不同」**，由 `verify:ops` 断言锁死（去掉逗号后逐字相等、CSV 大数值无逗号）。
-- 备选（已否决）：CSV 也带千分位 ⇒ 保住旧契约，但牺牲 Excel 可计算性，对数据导出场景是明显退化。
+- 原契约「表格与 CSV 数值语义一致、文本表示不同」已随 CSV 退场；新契约是
+  「xlsx 里底层数值 = 页面数值，显示格式负责千分位 / 百分比」，由
+  `verify_ops_daily_export.py` 与 `verify:ops` 分别锁后端结构与前端 layout。
 
 ### D4 · 成本率环比用「百分点差 + 中性色」
 
