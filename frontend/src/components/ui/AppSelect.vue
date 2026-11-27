@@ -50,6 +50,31 @@ const props = withDefaults(
     disabled?: boolean;
     /** 是否可搜索；分组下拉建议开启 */
     filterable?: boolean;
+    /**
+     * 未选中时的提示文案（默认保持 EP 原样「请选择」，其他页 0 变化）。
+     *
+     * @remarks
+     * 与 `emptyValues` 配套看：EP 2.9+ 默认把 `''` / `null` / `undefined` 都算**空值**
+     * （`use-empty-values` 的 `DEFAULT_EMPTY_VALUES`），值为空时选择框只显示
+     * placeholder、**不显示选项 label**——所以「空串 = 不过滤」这种约定值
+     * （店铺运营页的「全部店铺」）默认是看不见的。两个文案各司其职：
+     * placeholder 管「还没拿到选项列表」的瞬间，`emptyValues` 管稳态显示。
+     */
+    placeholder?: string;
+    /**
+     * 哪些值算「空值」；不传则用 EP 默认 `["", undefined, null]`。
+     *
+     * @remarks
+     * 把 `""` 从空值里**摘掉**（传 `[undefined, null]`），EP 就会按正常选中项渲染
+     * 它的 label（`useSelect`：`hasModelValue = !isEmptyValue(modelValue)` ⇒
+     * 显示 `states.selectedLabel` 而不是 placeholder）。这样「全部店铺」是
+     * **正常字色的已选项**，与右侧原生「全部类型」下拉观感一致，
+     * ⛔ 不是灰色的「还没选」。
+     *
+     * ⚠️ 只在「空串本身是一个有语义的选项」的页面传；其他页保持缺省，
+     * 免得把「未选」和「选了全部」两种状态糊成一样。
+     */
+    emptyValues?: unknown[];
     /** 无匹配时的文案 */
     noMatchText?: string;
   }>(),
@@ -57,6 +82,8 @@ const props = withDefaults(
     width: 96,
     disabled: false,
     filterable: false,
+    placeholder: "请选择",
+    emptyValues: undefined,
     noMatchText: "无匹配数据",
   }
 );
@@ -109,6 +136,8 @@ const flatOptions = computed<AppSelectOption[]>(() =>
     v-model="inner"
     :disabled="disabled"
     :filterable="filterable"
+    :placeholder="placeholder"
+    :empty-values="emptyValues"
     :no-match-text="noMatchText"
     class="app-select"
     :style="{ width: width + 'px' }"

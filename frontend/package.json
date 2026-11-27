@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
-    "verify": "npm run verify:font && npm run verify:tokens && npm run verify:ep && npm run verify:chat && npm run verify:month && npm run verify:agg && npm run verify:inventory && npm run verify:virtual && npm run verify:ops",
+    "verify": "npm run verify:font && npm run verify:tokens && npm run verify:ep && npm run verify:chat && npm run verify:month && npm run verify:agg && npm run verify:inventory && npm run verify:virtual && npm run verify:ops && npm run verify:brush && npm run verify:delta && npm run verify:helpers && npm run verify:index",
+    "verify:index": "node verify_check_index.mjs",
+    "verify:delta": "node verify_compare_delta.mjs",
+    "verify:helpers": "node verify_structure_helpers.mjs",
     "verify:font": "node verify_font.mjs",
     "verify:tokens": "node verify_text_tokens.mjs",
     "verify:ep": "node verify_element_plus.mjs",
@@ -16,7 +19,8 @@
     "verify:agg": "esbuild verify_agg.mjs --bundle --platform=node --format=esm --outfile=node_modules/.cache/verify_agg.mjs --log-level=warning && node node_modules/.cache/verify_agg.mjs",
     "verify:inventory": "esbuild verify_inventory_display.mjs --bundle --platform=node --format=esm --outfile=node_modules/.cache/verify_inventory_display.mjs --log-level=warning && node node_modules/.cache/verify_inventory_display.mjs",
     "verify:virtual": "esbuild verify_virtual_list.mjs --bundle --platform=node --format=esm --outfile=node_modules/.cache/verify_virtual_list.mjs --log-level=warning && node node_modules/.cache/verify_virtual_list.mjs",
-    "verify:ops": "esbuild verify_ops_daily.mjs --bundle --platform=node --format=esm --outfile=node_modules/.cache/verify_ops_daily.mjs --log-level=warning && node node_modules/.cache/verify_ops_daily.mjs"
+    "verify:ops": "esbuild verify_ops_daily.mjs --bundle --platform=node --format=esm --outfile=node_modules/.cache/verify_ops_daily.mjs --log-level=warning && node node_modules/.cache/verify_ops_daily.mjs",
+    "verify:brush": "esbuild verify_brush_order.mjs --bundle --platform=node --format=esm --outfile=node_modules/.cache/verify_brush.mjs --log-level=warning && node node_modules/.cache/verify_brush.mjs"
   },
   "dependencies": {
     "@tanstack/vue-virtual": "^3.10.8",

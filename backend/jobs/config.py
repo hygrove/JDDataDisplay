@@ -12,6 +12,7 @@
   BATCH_RETRY_MAX_ATTEMPTS / BATCH_RETRY_BASE_DELAY  重试次数与退避基数
   JD_ORGANIZE            源表整理器执行模式 off | dry-run（默认）| on
   JD_OPS_DAILY_DIR       店铺日常运营数据（月报 JSON）目录，默认 ResourceData/店铺日常运营数据
+  JD_BRUSH_ORDER_DIR     刷单（补单）记录 Excel 目录，默认 ResourceData/刷单数据表
   JD_OPS_WRITE_PASSWORD  运营数据写密码（ADR-0022）；主路径是仓库根 .env，环境变量可覆盖
   JD_OPS_PASSWORD_FILE   可选：覆盖密码配置文件路径（测试 / 异地自定义），默认仓库根 .env
   JD_OPS_TOKEN_TTL       写操作令牌有效期秒数，默认 18000（5 小时），下限 60；
@@ -67,6 +68,10 @@ INVENTORY_SOURCE_DIR = Path(os.getenv("JD_INVENTORY_DIR", BACKEND_DIR.parent / "
 # OPS_DAILY_SOURCE_DIR：店铺日常运营数据（月报 JSON）目录，供 ops_daily 读取。
 # 与 POP 单品明细、库存快照是三条独立链路：各有自己的源目录与库表，互不写入对方的表。
 OPS_DAILY_SOURCE_DIR = Path(os.getenv("JD_OPS_DAILY_DIR", POP_SOURCE_DIR / "店铺日常运营数据"))
+
+# BRUSH_ORDER_SOURCE_DIR：刷单（补单）记录 Excel 目录，供 brush_order 读取。
+# 下面按 yyyy-mm 月份子目录分类，目录名是「串日期」补年份的唯一依据（见 ADR-0025）。
+BRUSH_ORDER_SOURCE_DIR = Path(os.getenv("JD_BRUSH_ORDER_DIR", POP_SOURCE_DIR / "刷单数据表"))
 
 # INV_PIC_DIR：库存 SKU 商品图目录（数据源，**只读**）。
 # 下面是 4 个业务线子目录：jpzy(家配) / kqzy(卡求) / ybzy(医拜) / pop(POP 模块)，

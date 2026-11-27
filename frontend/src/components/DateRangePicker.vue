@@ -4,7 +4,7 @@
 // 额外提供快捷按钮：当月 / 上月（与数据可用区间取交集）；
 // showLastWeek=true 时再追加「近一周」——以数据最新日为终点的 7 天（默认区间，单品分析页用）。
 import { computed, ref, nextTick } from "vue";
-import { monthBounds, monthBoundsOf, availableMonths, recentDaysRange, type MonthCell } from "../utils/month";
+import { monthBounds, monthBoundsOf, availableMonths, recentDaysRange, monthKeyOfRange, type MonthCell } from "../utils/month";
 import { claimOverlay, useOverlayLock, acquireOverlay } from "../utils/overlay";
 
 /**
@@ -21,6 +21,13 @@ const props = defineProps<{
   max?: string;
   /** 是否显示「近一周」快捷按钮（单品分析页用 true） */
   showLastWeek?: boolean;
+  /**
+   * 是否显示「最近一天」快捷按钮（刷单数据页用 true：默认只看数据最新那一天）。
+   *
+   * @remarks 与「近一周」同样锚定 `max`（数据最新日）而不是系统今天——数据滞后时
+   * 按今天算会筛出空集，用户只会以为页面坏了。
+   */
+  showLastDay?: boolean;
 }>();
 
 /**
@@ -447,17 +454,12 @@ const monthGrid = computed<MonthCell[]>(() => {
  * 刻意读 props.start/end 而不是 pending：pending 是日历面板的临时草稿，
  * 页面刚加载时还没开过面板就是空串，用它会导致按钮一直显示「月份」而非选中月。
  * 按钮反映的是"已生效的区间"，与 pending 无关。
+ *
+ * 判定交给 `monthKeyOfRange`（⛔ 在这里再算一遍日期算术）：它拿**裁剪后的整月区间**
+ * 比对，所以「数据只到 11-23」时点 11 月得到 `11-01 ~ 11-23` 仍然算命中当月；
+ * 旧实现拿自然月首末日（`11-01 ~ 11-30`）比对，只要数据没铺满整月就永远不高亮。
  */
-const activeMonthKey = computed(() => {
-  const { start, end } = props;
-  if (!start || !end) return "";
-  // 起止同月且端点分别为 1 号与该月最后一天，才算「选中整月」
-  if (start.slice(8) !== "01") return "";
-  const m0 = Number(start.slice(5, 7)) - 1;
-  const lastDay = new Date(Number(start.slice(0, 4)), m0 + 1, 0).getDate();
-  if (end !== `${start.slice(0, 7)}-${pad(lastDay)}`) return "";
-  return start.slice(0, 7);
-});
+const activeMonthKey = computed(() => monthKeyOfRange(props.start, props.end, props.min, props.max));
 
 /**
  * 月份按钮上显示的文案：命中整月时显示 "2026-09"，否则显示静态 "月份"。
@@ -637,6 +639,25 @@ function applyLastWeek() {
   emit("change", r);
   closePanel();
 }
+
+/**
+ * 快捷按钮「最近一天」：只取数据最新的那一天（刷单数据页的默认区间）。
+ *
+ * @remarks 与「近一周」同一条算法（`recentDaysRange(1, …)`），刻意不复用「今天」：
+ * 刷单表由 20:15 夜链导入，看「今天」大概率是空集，用户要的「最新一天」是**数据**最新一天。
+ *
+ * @returns {void} emit 出单日区间后关闭面板。
+ * @example
+ * ```ts
+ * applyLastDay(); // max=2026-11-23 -> { start: "2026-11-23", end: "2026-11-23" }
+ * ```
+ */
+function applyLastDay() {
+  const end = props.max || props.end;
+  if (!end) return;
+  emit("change", recentDaysRange(1, props.min, end));
+  closePanel();
+}
 </script>
 
 <template>
@@ -649,6 +670,7 @@ function applyLastWeek() {
     </button>
     <div class="drp-quick" data-testid="date-range-quick">
       <button v-if="showLastWeek" class="qm" type="button" @click="applyLastWeek">近一周</button>
+      <button v-if="showLastDay" class="qm" type="button" @click="applyLastDay">最近一天</button>
       <button class="qm" type="button" @click="applyMonth(0)">当月</button>
       <button class="qm" type="button" @click="applyMonth(-1)">上月</button>
       <button
@@ -733,9 +755,14 @@ function applyLastWeek() {
             <span v-for="w in weekdays" :key="w">{{ w }}</span>
           </div>
           <div class="drp-grid">
-            <span
+            <!-- ⛔ 格子用 <span>：本组件一旦被包进 <label>，点 span 会触发 label 的激活
+                 行为（span 不是 interactive content），浏览器把第二次 click 转发给第一个
+                 labelable 后代 = 触发按钮 → openPanel() 把 pending 重置回 props → 日期选不上。
+                 下面的月份格子 .mcell 同样是 button，正是因为它才没中招。 -->
+            <button
               v-for="(d, i) in g"
               :key="i"
+              type="button"
               class="cell"
               :class="{
                 empty: !d,
@@ -744,8 +771,9 @@ function applyLastWeek() {
                 end: d && isEnd(d),
                 inrange: d && inRange(d),
               }"
+              :disabled="!d || disabled(d)"
               @click="pick(d)"
-              >{{ d ? Number(d.slice(8)) : "" }}</span
+              >{{ d ? Number(d.slice(8)) : "" }}</button
             >
           </div>
         </div>
@@ -882,7 +910,9 @@ function applyLastWeek() {
 .drp-trigger:focus {
   outline: none;
   border-color: var(--color-brand);
-  box-shadow: 0 0 0 3px rgba(225, 37, 27, 0.08);
+  /* 光圈色走令牌（原来是写死的 rgba(225,37,27,…) 品牌红）：
+     刷单数据页在局部作用域里把 --color-brand 覆盖成蓝色，硬编码红会漏出品牌色。 */
+  box-shadow: 0 0 0 3px var(--color-brand-tint);
 }
 .drp-trigger .placeholder {
   color: var(--color-text-5);
@@ -964,12 +994,21 @@ function applyLastWeek() {
   display: flex;
   align-items: center;
   justify-content: center;
+  /* button 的 UA 默认值要显式清掉，否则格子会带出边框和 ButtonFace 底色 */
+  border: none;
+  padding: 0;
+  background: transparent;
+  font-family: inherit;
   font-size: calc(12px * var(--font-scale));
   color: var(--color-text-2);
   border-radius: var(--radius-md);
   cursor: pointer;
   user-select: none;
   transition: background 0.12s, color 0.12s;
+}
+.cell:disabled {
+  /* 禁用态颜色由 .empty / .disabled 各自规定，⛔ 让 UA 的 graytext 渗进来 */
+  color: inherit;
 }
 .cell:hover:not(.empty):not(.disabled) {
   background: var(--color-brand-tint);

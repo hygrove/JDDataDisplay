@@ -144,6 +144,16 @@ function onShopClick(shop: string) {
         >
           店铺运营数据
         </router-link>
+        <!-- 刷单数据：与「店铺运营数据」同样三重隔离（不进 manifest、不落
+             /module/:moduleId），所以也必须放在本节而不是「店铺」分组。 -->
+        <router-link
+          class="nav-item"
+          :class="{ active: route.path === '/brush-order' }"
+          to="/brush-order"
+          data-testid="app-nav-brush-order"
+        >
+          刷单数据
+        </router-link>
       </div>
 
       <div v-if="route.params.moduleId" class="nav-section grow" data-testid="app-nav-shops">

@@ -8,6 +8,8 @@
 //   availableMonths  由数据可用区间 [min, max] 反推「有数据月份清单」（含中间无数据的空档月），
 //                    供月份选择器渲染：既不写死近N 个月，也不会漏掉数据跨度大的月份。
 //   recentDaysRange  以数据最新日 max 为终点往前推 N 天（含终点当天），用于「近一周」等快捷区间。
+//   monthKeyOfRange  反查「当前区间是否正好等于某个裁剪后的整月」，用于月份面板的高亮判定
+//                    （判定只在这里做一次，渲染层不再重复算日期算术）。
 //
 // 用法：
 //   - 日期区间筛选（单品分析页）：直接用返回的 { start, end }；
@@ -177,6 +179,35 @@ export function availableMonths(min?: string, max?: string): MonthCell[] {
     out.push({ year, month0, key: `${year}-${pad(month0 + 1)}`, hasData });
   }
   return out;
+}
+
+/**
+ * 判断当前区间是否**正好等于某个整月**（与数据区间取交集之后的整月），命中则返回该月 "YYYY-MM"。
+ *
+ * @remarks
+ * 这是月份快捷面板「哪个月该高亮」的唯一判定处，刻意不放在组件里算：
+ * `monthBoundsOf` 会把整月裁剪到数据区间（例如数据只到 11-23，则 11 月区间是
+ * 11-01 ~ 11-23），所以高亮比较**必须拿裁剪后的结果**逐端对齐。
+ * 若改用「start/end 的年月相同」这种朴素判断，用户点过「当月」之后再把区间
+ * 缩到月内某几天，面板仍会把那个月标成选中态——显示与真实区间不一致。
+ *
+ * @param {string} start - 当前区间起始日 "YYYY-MM-DD"。
+ * @param {string} end - 当前区间截止日 "YYYY-MM-DD"。
+ * @param {string} [min] - 数据最早日期，用于复现裁剪规则。
+ * @param {string} [max] - 数据最新日期，用于复现裁剪规则。
+ * @returns {string} 命中的月份 key（如 "2026-11"）；未命中整月时返回空串。
+ * @example
+ * ```ts
+ * monthKeyOfRange("2026-11-01", "2026-11-23", "2026-10-01", "2026-11-23"); // "2026-11"（裁剪后的整月）
+ * monthKeyOfRange("2026-11-05", "2026-11-23", "2026-10-01", "2026-11-23"); // ""（区间被手工缩窄，不再是整月）
+ * monthKeyOfRange("2026-10-01", "2026-11-23");                            // ""（跨月）
+ * ```
+ */
+export function monthKeyOfRange(start: string, end: string, min?: string, max?: string): string {
+  if (!start || !end || start.slice(0, 7) !== end.slice(0, 7)) return "";
+  const [y, m] = start.slice(0, 7).split("-").map(Number);
+  const bounds = monthBoundsOf(y, m - 1, min, max);
+  return bounds.start === start && bounds.end === end ? start.slice(0, 7) : "";
 }
 
 /**

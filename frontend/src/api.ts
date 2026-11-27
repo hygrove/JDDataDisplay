@@ -5,6 +5,23 @@
 //    写死域名会让「换端口部署」或「走 https」时全部请求失败。
 import { splitSseFrames, parseSseFrame } from "./modules/chat";
 import { queryString, PAGE_SIZE, OPS_TOKEN_KEY, OPS_TOKEN_TTL_KEY } from "./modules/opsDaily";
+import {
+  BRUSH_TOKEN_KEY,
+  BRUSH_TOKEN_TTL_KEY,
+  buildBrushQuery,
+} from "./modules/brushOrder";
+import type {
+  BrushAuthResult,
+  BrushData,
+  BrushMeta,
+  BrushQuery,
+  BrushRefreshResult,
+  BrushRowCreatePayload,
+  BrushShopAgg,
+  BrushWarning,
+  BrushWriteResult,
+  BrushWriteStatus,
+} from "./modules/brushOrder";
 import type {
   OpsAuthResult,
   OpsDailyData,
@@ -984,4 +1001,280 @@ export function deleteOpsDailyRow(
     `/ops-daily/rows/${id}?base_revision=${baseRevision}`,
     getOpsToken(),
   );
+}
+
+// ============================================================
+// 刷单数据（/brush-order）：只读四端点 + 写三端点（工单 02 / 05 的前端侧）
+// ============================================================
+
+
+/**
+ * 只读接段的公共参数串（含默认每页行数）。
+ *
+ * @remarks `page_size` 缺省时补 50：后端也会补，但前端补一次，
+ * `/data` 的 URL 与实际生效值一致，便于把链接直接发给同事复现同一屏。
+ *
+ * @param q - 查询参数。
+ * @returns URL 查询串。
+ * @example
+ * ```ts
+ * brushQuery({ start: "2026-11-23", group: "date", page: 1 }); // "start=2026-11-23&group=date&page=1&page_size=50"
+ * ```
+ */
+function brushQuery(q: BrushQuery): string {
+  return buildBrushQuery({ ...q, page_size: q.page_size ?? 50 });
+}
+
+/**
+ * 拉取刷单元信息（`/api/brush-order/meta`）：店铺清单、数据起止、告警计数。
+ *
+ * @remarks 本页日期控件的 min/max、店铺下拉、警示条计数全部由它驱动，
+ * ⛔ 不写死月份清单（新月份入库后自动出现）。
+ *
+ * @param signal - 可选取消信号（路由离开 / 筛选变化时丢弃旧请求）。
+ * @returns 元信息。
+ * @throws {Error} 非 2xx 或网络中断。
+ * @example
+ * ```ts
+ * const meta = await fetchBrushMeta();
+ * meta.data_through; // "2026-11-23"
+ * ```
+ */
+export function fetchBrushMeta(signal?: AbortSignal): Promise<BrushMeta> {
+  return get<BrushMeta>("/brush-order/meta", signal);
+}
+
+/**
+ * 拉取刷单明细（`/api/brush-order/data`）：以「组」为最小分页单位的整组数据。
+ *
+ * @remarks 汇总行合计的是**整组**（后端保证组不跨页），不是本页可见部分；
+ * `page_start_index` 由后端下发，供序号跨页连续（工单 02 契约）。
+ *
+ * @param q - 查询参数（start/end/shop/group/page）。
+ * @param signal - 可选取消信号。
+ * @returns 本页整组数据 + KPI + 分页信息。
+ * @throws {Error} 非 2xx 或网络中断。
+ * @example
+ * ```ts
+ * const d = await fetchBrushData({ start: "2026-11-23", end: "2026-11-23", group: "date", page: 1 });
+ * d.groups.length; // 1
+ * ```
+ */
+export function fetchBrushData(q: BrushQuery, signal?: AbortSignal): Promise<BrushData> {
+  return get<BrushData>(`/brush-order/data?${brushQuery(q)}`, signal);
+}
+
+/**
+ * 拉取店铺聚合（`/api/brush-order/shops`）：概览页排名柱与占比环的数据源。
+ *
+ * @remarks 聚合在后端做（受筛选区间约束），⛔ 前端用当前页明细自行累加——
+ * 那会把「本页合计」当成「区间合计」展示。
+ *
+ * @param q - 查询参数（start/end/shop）。
+ * @param signal - 可选取消信号。
+ * @returns 按刷单总金额倒序的店铺聚合列表。
+ * @throws {Error} 非 2xx 或网络中断。
+ * @example
+ * ```ts
+ * const shops = await fetchBrushShops({ start: "2026-11-01", end: "2026-11-23" });
+ * shops[0].total; // 榜首的「金额 + 佣金」
+ * ```
+ */
+export function fetchBrushShops(q: BrushQuery, signal?: AbortSignal): Promise<BrushShopAgg[]> {
+  return get<BrushShopAgg[]>(`/brush-order/shops?${buildBrushQuery({ ...q })}`, signal);
+}
+
+/**
+ * 拉取导入告警明细（`/api/brush-order/warnings`）：警示条展开区的内容。
+ *
+ * @param level - 可选级别过滤（info / warn / error）。
+ * @param limit - 条数上限，默认 200（与后端默认一致）。
+ * @param signal - 可选取消信号。
+ * @returns 由新到旧的告警列表。
+ * @throws {Error} 非 2xx 或网络中断。
+ * @example
+ * ```ts
+ * const ws = await fetchBrushWarnings();
+ * ws.filter((w) => w.category === "alias").length; // 列名别名映射次数
+ * ```
+ */
+export function fetchBrushWarnings(
+  level?: string,
+  limit = 200,
+  signal?: AbortSignal
+): Promise<BrushWarning[]> {
+  const params = buildBrushQuery({ level, limit });
+  return get<BrushWarning[]>(`/brush-order/warnings?${params}`, signal);
+}
+
+/**
+ * 导出刷单数据为 xlsx（三个 sheet：全部数据 / 按日期分类 / 按店铺分类）。
+ *
+ * 后端全量生成（不受分页影响），返回 Blob 由调用方用 `<a download>` 触发下载；
+ * 导出范围由 `period` / `shop` 决定，**与页面当前筛选解耦**（ADR-0027）。
+ *
+ * @param period - 期间：`2026-11`（按月）或 `2026`（按年）。
+ * @param shop - 店铺名精确匹配；空串 / 省略 = 全部店铺。
+ * @returns {Promise<Blob>} xlsx 文件 Blob。
+ * @throws {Error} 非 2xx（404 该期间无数据 / 400 非法期间），
+ *      message 形如 `404 {"detail":"2026-11 没有刷单数据"}`，
+ *      由 `classifyBrushError` 反解析成可读文案。
+ * @example
+ * ```ts
+ * const blob = await exportBrushOrderXlsx("2026-11", "甲店");
+ * ```
+ */
+export async function exportBrushOrderXlsx(period: string, shop?: string): Promise<Blob> {
+  const params = new URLSearchParams({ period });
+  if (shop) params.set("shop", shop);
+  const res = await fetch(`${BASE}/brush-order/export?${params.toString()}`);
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.blob();
+}
+
+/**
+ * 读取本会话的刷单写令牌。
+ *
+ * @remarks 与运营数据页的 `getOpsToken` **各自独立**（密钥受众不同，令牌互不通用），
+ * 存储不可用时静默返回空串，随后写请求会收到 401 并重新弹口令。
+ *
+ * @returns 令牌；没有则空串。
+ * @example
+ * ```ts
+ * const t = getBrushToken(); // "" 或 "eyJ1aWQ..."
+ * ```
+ */
+export function getBrushToken(): string {
+  try {
+    return sessionStorage.getItem(BRUSH_TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 保存写令牌与服务端签发的有效期（一起存，弹层才能回显「本会话有效 N 分钟」）。
+ *
+ * @param token - `/auth` 返回的令牌。
+ * @param ttlSeconds - 有效期秒数；非正数时不落盘。
+ * @returns {void}
+ * @example
+ * ```ts
+ * setBrushToken(res.token, res.expires_in);
+ * ```
+ */
+export function setBrushToken(token: string, ttlSeconds?: number): void {
+  try {
+    sessionStorage.setItem(BRUSH_TOKEN_KEY, token);
+    if (Number.isFinite(ttlSeconds) && (ttlSeconds ?? 0) > 0) {
+      sessionStorage.setItem(BRUSH_TOKEN_TTL_KEY, String(Math.floor(ttlSeconds as number)));
+    }
+  } catch {
+    /* 隐私模式：不阻断页面，写操作会要求重新输入 */
+  }
+}
+
+/**
+ * 读取本会话令牌的有效期（秒）。
+ *
+ * @returns 秒数；缺失或非法返回 null（⛔ 前端不写死默认时长，它由服务端 `.env` 决定）。
+ * @example
+ * ```ts
+ * getBrushTokenTtl(); // 18000
+ * ```
+ */
+export function getBrushTokenTtl(): number | null {
+  try {
+    const n = Number(sessionStorage.getItem(BRUSH_TOKEN_TTL_KEY));
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 清除写令牌与其有效期（401 / 用户主动退出时调用）。
+ *
+ * @returns {void}
+ * @example
+ * ```ts
+ * clearBrushToken();
+ * ```
+ */
+export function clearBrushToken(): void {
+  try {
+    sessionStorage.removeItem(BRUSH_TOKEN_KEY);
+    sessionStorage.removeItem(BRUSH_TOKEN_TTL_KEY);
+  } catch {
+    /* 同上 */
+  }
+}
+
+/** 用口令换短期签名令牌（`POST /api/brush-order/auth`）。 */
+export function authBrushOrder(password: string): Promise<BrushAuthResult> {
+  return post<BrushAuthResult>("/brush-order/auth", { password });
+}
+
+/**
+ * 服务端是否开放写入口（`GET /api/brush-order/write-status`）。
+ *
+ * @remarks 公开无鉴权：前端据此**隐藏**新增/删除按钮，
+ * 而不是让用户点了才被告知「未配置写口令」（后端模型注释的明确要求）。
+ *
+ * @param signal - 可选取消信号。
+ * @returns `{ write_enabled }`。
+ * @example
+ * ```ts
+ * (await fetchBrushWriteStatus()).write_enabled; // true
+ * ```
+ */
+export function fetchBrushWriteStatus(signal?: AbortSignal): Promise<BrushWriteStatus> {
+  return get<BrushWriteStatus>("/brush-order/write-status", signal);
+}
+
+/**
+ * 手动刷新刷单数据（`POST /api/brush-order/refresh`）。
+ *
+ * @remarks 后端重读 `ResourceData/刷单数据表/yyyy-mm/*.xlsx` 并幂等导入，
+ * **不跑 POP / 库存链路**。前端拿到结果后必须重拉 `/meta` 与当前视图数据
+ * （数据上界、最近导入时间、告警计数都会变）。
+ * ⚠️ 并发刷新时后端回 503（"正在刷新中"），由调用方按错误提示处理。
+ *
+ * @returns 刷新摘要（ok / reason / changed / data_through 等）。
+ * @example
+ * ```ts
+ * const r = await postBrushRefresh();
+ * if (!r.ok) showError(r.error);
+ * ```
+ */
+export function postBrushRefresh(): Promise<BrushRefreshResult> {
+  return post<BrushRefreshResult>("/brush-order/refresh", {});
+}
+
+/** 新增一条刷单记录（`POST /rows`，落库标记 is_manual，下次导入不覆盖）。 */
+export function createBrushRow(payload: BrushRowCreatePayload): Promise<BrushWriteResult> {
+  return post<BrushWriteResult>("/brush-order/rows", payload, getBrushToken());
+}
+
+/** 删除一行（`DELETE /rows/{id}`，后端同事务登记墓碑）。 */
+export function deleteBrushRow(rowId: number): Promise<BrushWriteResult> {
+  return del<BrushWriteResult>(`/brush-order/rows/${rowId}`, getBrushToken());
+}
+
+/**
+ * 撤销删除墓碑（`DELETE /tombstones/{order_no}`）。
+ *
+ * @remarks 只清墓碑、不当场插数据行：恢复走已验证的幂等导入路径，
+ * 下一次 20:15 夜链（或手动 CLI）会把该行重新写回库。前端提示要照这个口径说，
+ * ⛔ 别说成「已恢复」。订单号可能含中文店名以外的字符，必须 encodeURIComponent。
+ *
+ * @param orderNo - 订单号。
+ * @returns 后端结果文案。
+ * @example
+ * ```ts
+ * await restoreBrushTombstone("3689435012380077");
+ * ```
+ */
+export function restoreBrushTombstone(orderNo: string): Promise<BrushWriteResult> {
+  return del<BrushWriteResult>(`/brush-order/tombstones/${encodeURIComponent(orderNo)}`, getBrushToken());
 }

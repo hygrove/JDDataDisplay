@@ -25,6 +25,9 @@ from fastapi.staticfiles import StaticFiles
 
 from ..jobs import config
 from .api import router as api_router
+from .brush_order_api import router as brush_order_router
+from .brush_order_refresh import router as brush_order_refresh_router
+from .brush_order_write_api import router as brush_order_write_router
 from .chat_api import router as chat_router
 from .inventory_api import router as inventory_router
 from .inventory_refresh import router as inventory_refresh_router
@@ -66,6 +69,16 @@ app.include_router(ops_daily_router)
 # 分开注册，一眼看清「哪些 ops 端点会写库」（同 ADR-0021 的库存刷新边界）。
 # ⚠️ 同样必须挂在 SPA 回退路由之前，否则 POST 之外的 GET /revision 会被吞成 index.html。
 app.include_router(ops_daily_write_router)
+# 刷单数据（/api/brush-order/{meta,data,shops,warnings}）：只读 brush_* 表，
+# 与 ops-daily / 库存是三条独立链路。⚠️ 同样必须挂在 SPA 回退路由之前。
+app.include_router(brush_order_router)
+# 刷单数据**写库**端点（/api/brush-order/{auth,rows,tombstones}）：与上面的只读路由
+# 分开注册，一眼看清「哪些刷单端点会写库」（同 ADR-0021/0022 的边界）。
+# 令牌受众是 "jd-brush-write|"，ops 那套令牌在这里一律 401。
+app.include_router(brush_order_write_router)
+# 刷单手动刷新（/api/brush-order/refresh）：重读刷单文件夹并幂等导入，
+# 与 /api/refresh 的全量批处理分开（不碰 POP / 库存链路）。
+app.include_router(brush_order_refresh_router)
 
 
 # 启动钩子：确保 SQLite 表已存在（幂等）。
@@ -83,6 +96,18 @@ def _init_db_schema() -> None:
         ensure_erp_map_schema()
     except Exception as e:  # noqa: BLE001
         print(f"[db] 启动建表失败（不影响页面）：{type(e).__name__}: {e}")
+
+    # 刷单表单独一段：openpyxl 由 brush_order 模块带进来，放函数内 import
+    # 才不会拖慢服务启动；建表失败也只让刷单页暂时空着，⛔ 连带影响既有页面。
+    try:
+        from contextlib import closing
+
+        from ..jobs import brush_order
+
+        with closing(brush_order.get_conn()) as conn:
+            brush_order.ensure_schema(conn)
+    except Exception as e:  # noqa: BLE001
+        print(f"[brush_order] 启动建表失败（不影响页面）：{type(e).__name__}: {e}")
 
 # SPU 原图：目录可能尚不存在（首次跑批处理前），先建目录避免 StaticFiles 启动即报错
 config.IMAGES_DIR.mkdir(parents=True, exist_ok=True)
