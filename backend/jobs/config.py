@@ -111,6 +111,12 @@ SUMMARY_TOP_N = 10
 #    只有显式设成 on 才会真搬文件。语义与校验见 organize.resolve_mode。
 ORGANIZE_MODE = os.getenv("JD_ORGANIZE", "dry-run")
 
+# ---- 工作区清理（workspace_cleanup，ADR-0026）----
+# CLEANUP_MODE：工作区清理的执行模式，取值 off | dry-run（默认）| on。
+# ⚠️ 默认 dry-run：删调试产物是不可逆动作（`.scratch` 被 gitignore，删了无 git 兜底），
+# 必须先出报告人工过目再转 on。语义与校验见 workspace_cleanup.resolve_mode。
+CLEANUP_MODE = os.getenv("JD_CLEANUP", "dry-run")
+
 # ---- 库存快照淘汰（ADR-0015）----
 # INVENTORY_RETENTION_MODE：库存快照淘汰的执行模式，取值 off | dry-run | on。
 # ⚠️ 默认 **dry-run**：这是**不可逆**动作（删源文件 + 删入库行），与 organize 归档

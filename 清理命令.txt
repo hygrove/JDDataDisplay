@@ -1,0 +1,1 @@
+.venv\Scripts\python.exe -m backend.jobs.workspace_cleanup --mode on --yes --kill-locked
