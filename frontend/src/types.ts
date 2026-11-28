@@ -888,3 +888,162 @@ export interface RestockListResponse {
   /** 涉及的 SKU 个数 */
   sku_count: number;
 }
+
+// ---------- POP 店铺库存模块（与 backend/app/pop_inventory_api.py 对齐） ----------
+
+/**
+ * POP 覆盖矩阵 / SKU 明细里一个城市格的库存三值 + 可售（查询层现算，不落库）。
+ */
+export interface PopCityCell {
+  /** 城市名（= 仓库名称前两字，固定 7 城） */
+  city: string;
+  /** 库存数量 */
+  stock_qty: number;
+  /** 店铺库存预占 */
+  shop_prestore: number;
+  /** 组套占用量 */
+  combo_occupy: number;
+  /** 可售 = 库存 − 预占 − 组套占用（后端现算） */
+  available: number;
+}
+
+/**
+ * POP 明细里的一行（以 **SKU** 为单位）：固定 7 城库存（缺货城市补 0）+ 图片。
+ */
+export interface PopSkuRow {
+  /** 商家商品编码（SKU） */
+  sku: string;
+  /** 店铺商品名称 */
+  product_name: string | null;
+  /** 店铺名称 */
+  shop: string | null;
+  /** 店铺编码 */
+  shop_code: string | null;
+  /** 店铺管理方式 */
+  shop_mgmt_mode: string | null;
+  /** 事业部编码 */
+  division_code: string | null;
+  /** 事业部名称 */
+  division_name: string | null;
+  /** 事业部商品编码 */
+  division_sku: string | null;
+  /** 固定 7 城库存（顺序与 meta.cities 一致，缺货城市值为 0） */
+  cities: PopCityCell[];
+  /** 7 城库存合计 */
+  total_stock: number;
+  /** 7 城预占合计 */
+  total_prestore: number;
+  /** 7 城可售合计 */
+  total_available: number;
+  /** 商品图访问路径（/inv-pics/pop/<sku>.jpg）；无图为 null */
+  pic: string | null;
+}
+
+/**
+ * POP 分页明细 / 覆盖矩阵响应（/api/inventory-pop/{rows,matrix}）。
+ */
+export interface PopRowsResponse {
+  /** 过滤后总 SKU 数 */
+  total: number;
+  /** 当前页码，从 1 开始 */
+  page: number;
+  /** 每页条数 */
+  page_size: number;
+  /** 当页行（以 SKU 为单位，固定 7 城） */
+  rows: PopSkuRow[];
+  /** 本次数据的最新快照日期；无数据为 null */
+  data_through: string | null;
+}
+
+/**
+ * POP 库存元信息（/api/inventory-pop/meta）。
+ */
+export interface PopInventoryMeta {
+  /** 固定 7 城展示顺序（拼音序） */
+  cities: string[];
+  /** 可选店铺列表 */
+  shops: string[];
+  /** 可选快照日期列表（降序） */
+  dates: string[];
+  /** 库内最新快照日期；无数据为 null */
+  data_through: string | null;
+  /** 库存源目录（后端绝对路径，只读诊断字段） */
+  source_dir: string;
+  /** 数据库文件路径（后端绝对路径，只读诊断字段） */
+  db_path: string;
+}
+
+/**
+ * POP 单城市阈值（/api/inventory-pop/alerts/summary 的 cities 数组项）。
+ */
+export interface PopAlertCityStat {
+  /** 城市中文名（与 meta.cities 同序同值） */
+  city: string;
+  /** 城市码（bj/cd/sx/sy/wh/xa/zq，与 DB 主键同源） */
+  code: string;
+  /** 城市级阈值（所有 SKU 统一生效；0 = 该城不检测） */
+  threshold: number;
+}
+
+/**
+ * POP 7 城阈值汇总响应。
+ */
+export interface PopAlertsSummary {
+  cities: PopAlertCityStat[];
+}
+
+/**
+ * POP 库存 KPI 聚合（/api/inventory-pop/summary）。
+ */
+export interface PopInventorySummary {
+  /** 库存总量（7 城求和） */
+  total_stock: number;
+  /** 预占总量（7 城求和） */
+  total_prestore: number;
+  /** 组套占用总量（7 城求和） */
+  total_combo: number;
+  /** 可售 = 库存 − 预占 − 组套占用 */
+  available: number;
+  /** SKU 数 */
+  sku_count: number;
+  /** 店铺数 */
+  shop_count: number;
+  /** 实际有货的城市数 */
+  city_count: number;
+  /** 实际有货的 SKU×城市格数 */
+  covered_cells: number;
+  /** 理论 SKU×城市格数（sku_count × 7） */
+  total_cells: number;
+  /** 缺货格数 = total_cells − covered_cells */
+  out_of_stock_cells: number;
+  /** 最新快照日期；无数据为 null */
+  data_through: string | null;
+}
+
+/**
+ * POP 库存手动刷新结果（POST /api/inventory-pop/refresh）。
+ *
+ * @remarks
+ * 与自营 {@link InventoryRefreshResult} 分开：POP 刷新**不带删除语义**，
+ * 只重跑 POP 摄入 + SKU 缩略图（不碰自营链路，也无淘汰旧日期）。
+ */
+export interface PopInventoryRefreshResult {
+  /** 是否整体成功；摄入失败为 false（缩略图失败不置 false） */
+  ok: boolean;
+  /** 结果短语，供前端直接显示 */
+  reason: string;
+  /** 本次是否有文件内容变化（false = 源表没动过，秒回） */
+  changed: boolean;
+  /** 探测到的 POP 库存源文件数 */
+  files: number;
+  /** 本次写入库的行数 */
+  rows: number;
+  /** 实际变更并重写库的文件数 */
+  changed_files: number;
+  /** 本次新生成的缩略图文件数 */
+  thumbs: number;
+  /** 本次刷新总耗时（秒） */
+  duration_seconds: number;
+  /** 失败原因；成功时为空串 */
+  error: string;
+}

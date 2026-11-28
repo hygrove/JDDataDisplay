@@ -72,7 +72,7 @@
 
 - **约束**：网页写操作只调 `ops_daily.insert_row` / `update_row` / `delete_row`，⛔ 不写裸 `UPDATE ops_shop_daily SET ...`。
 - **为什么**：这三个函数自动置 `is_manual = 1`（人工修订跨次导入存活）、删除自动登记墓碑（不会被导入「复活」）。绕过它们会让人工值被下次导入悄悄改回，**零报错**。`metrics` 的键还要过 `ATOMIC_KEYS` 白名单：5 个派生指标是 `SUM/SUM` 现算、不落库，写了也白写。
-- **怎么验证**：`python -m backend.jobs.verify_ops_daily_write_api`（89 断言，含 `is_manual` / 墓碑 / 派生列拒绝 / 409 乐观锁）。
+- **怎么验证**：`python -m backend.jobs.verify_ops_daily_write_api`（88 断言，含 `is_manual` / 墓碑 / 派生列拒绝 / 409 乐观锁）。
 - **论据**：`docs/adr/0022-ops-daily-crud-sync.md`。
 - **2026-11-25 扩展到刷单模块**：`/api/brush-order/*` 的写端点同样只调
   `brush_order.insert_row` / `delete_row` / `restore_tombstone`，⛔ 不写裸 `UPDATE/DELETE brush_order …`——
@@ -102,6 +102,7 @@
 - ⛔ **不引入 pytest**：`requirements.txt` 是完整 freeze（为异地复现）；沿用独立脚本 + 自制断言计数器 + `sys.exit(1)`。
 - 🔴 新端点必写 `response_model=`（否则 `/docs` 响应体空白）。
 - ✅ 端点验证优先 `TestClient(app)`：免端口占用、可 monkeypatch 造边界；起真服务仅作最终 curl 确认。
+- 🔴 **配了登录口令时 `TestClient(app)` 会 401**（ADR-0035）：只读 verify 脚本须在 `import backend.*` **之前**把 `JD_AUTH_CONFIG_FILE` 指向**不存在的临时文件**（`read_config()` 返回 `{}` ⇒ 门关），否则整套契约断言拿到 401 假红；专验登录门 / 写令牌的脚本另配临时 auth.json。2026-11-28 已给 8 个只读套件（pop/ops-daily/brush 的 api·export·refresh）补此旁路，新增同类脚本照此范式写。
 - 🔴 FastAPI 0.141.x + Starlette 1.6.x 的 `include_router` 在 `app.routes` 里是 `_IncludedRouter` 条目（非展开的 `APIRoute`）→ 判路由是否注册用 **TestClient 真发请求**，按 `r.path` 过滤会得 0（虚惊）。
 
 ### 前端
@@ -119,10 +120,10 @@
 
 ## 4. 部署与运维（避免"改了不生效"的鬼打墙）
 
-- 🔴 **每晚23:15 计划任务（`JDViz_DailyRefresh`，SYSTEM）跑的是工作区代码，不是某个 commit** → 未提交的半成品会被当晚任务直接吃到。改动要么尽快提交，要么当天别留半成品过夜。
+- 🔴 **每晚计划任务（`JDViz_DailyRefresh`，SYSTEM；触发时间见 `scripts/schedule.config.ps1`）跑的是工作区代码，不是某个 commit** → 未提交的半成品会被当晚任务直接吃到。改动要么尽快提交，要么当天别留半成品过夜。
 - 🔴 **托盘服务不热重载**：服务进程已把模块载入 `sys.modules`，`POST /api/refresh` 仍在旧代码上跑。验证后端改动要么**重启服务**（启停权归用户），要么用**新进程**直跑（如 `python -m backend.jobs.run_batch`）。
-- 🔴 **运营数据写密码设在仓库根 `.env` 本地文件**：键名 `JD_OPS_WRITE_PASSWORD`（ADR-0022 决策修订，2026-11-09）。`.env` 已被 `.gitignore:65` 忽略，入仓的是空键模板 `.env.example`；⛔ 代码内**无默认密码**、不进 public 仓库。环境变量同名键可**覆盖**文件（容器 / CI / 临时预览用），也可通过 `JD_OPS_PASSWORD_FILE` 改文件路径。两边都没配 ⇒ 所有写端点 503、`/revision` 返回 `write_enabled=false`、前端隐藏编辑入口（⛔ 绝不「没配就放行」）。**改 `.env` 无需重启**：`_password()` 每次请求读文件，改完下次请求生效、旧令牌立即失效；⚠️ 但改**代码**仍要按上一条重启服务（不热重载）。⛔ 文件只准放仓库根：放进 `frontend/dist` 会被 SPA 回退当静态文件直接下载。⚠️ 单端口 HTTP 无 TLS，密码明文传输，仅限内网 / 本机部署。
-- 🔴 **写令牌有效期默认 5 小时（18000 秒）**（ADR-0022 修订二，2026-11-10）：`JD_OPS_TOKEN_TTL` 与密码同一套优先级（环境变量 > 同一份 `.env` > 代码默认），**每次签发时现读**，改文件免重启；非法值跳过该来源、下限 60 秒，⛔ 不在导入期 `int(...)`（附录 A 踩过服务起不来）。⚠️ 只管**同一个标签页**：令牌存 `sessionStorage`，关/换标签页仍需重新验证，⛔ 别为「少输一次」擅自改 `localStorage`。⚠️ 前端**不硬编码「5 小时」**，时长由 `/auth` 的 `ttl_seconds` 下发、`formatOpsTokenTtl()` 回显，否则配置一改界面就说谎。
+- 🔴 **运营数据写口令设在仓库根 `auth.json`**：键名 `write_password`（ADR-0022 决策修订，2026-11-09；2026-11-28 起收敛到 auth.json，⛔ 不再解析 `.env`）。`auth.json` 已被 `.gitignore` 忽略，入仓的是模板 `auth.example.json`；⛔ 代码内**无默认口令**、不进 public 仓库。环境变量 `JD_OPS_WRITE_PASSWORD` 可**覆盖**文件（容器 / CI / 临时预览用）。两边都没配 ⇒ 所有写端点 503、`/revision` 返回 `write_enabled=false`、前端隐藏编辑入口（⛔ 绝不「没配就放行」）。**改 `auth.json` 无需重启**：`auth_config.write_password()` 每次请求读文件，改完下次请求生效、旧令牌立即失效；⚠️ 但改**代码**仍要按上一条重启服务（不热重载）。⛔ 文件只准放仓库根：放进 `frontend/dist` 会被 SPA 回退当静态文件直接下载。⚠️ 单端口 HTTP 无 TLS，口令明文传输，仅限内网 / 本机部署。
+- 🔴 **写令牌有效期默认 5 小时（18000 秒）**（ADR-0022 修订二，2026-11-10）：`JD_OPS_TOKEN_TTL` 与写口令同一套优先级（环境变量 > 同一份 `auth.json` 的 `write_token_ttl_seconds` > 代码默认），**每次签发时现读**，改文件免重启；非法值跳过该来源、下限 60 秒，⛔ 不在导入期 `int(...)`（附录 A 踩过服务起不来）。⚠️ 只管**同一个标签页**：令牌存 `sessionStorage`，关/换标签页仍需重新验证，⛔ 别为「少输一次」擅自改 `localStorage`。⚠️ 前端**不硬编码「5 小时」**，时长由 `/auth` 的 `ttl_seconds` 下发、`formatOpsTokenTtl()` 回显，否则配置一改界面就说谎。
 - ⚠️ 托盘日志文件名在导入期按"启动日"定死 → 查"今天"的访问日志要按**服务启动日**找文件。
 - 🔴 **organize 生产开关设在调度链路，不在服务进程**：开关 `JD_ORGANIZE ∈ off|dry-run|on`（默认 `dry-run`）写在 `scripts/refresh_daily.ps1` 的纯 ASCII 环境变量里（用户/交互式环境变量对 SYSTEM 任务无效）。详见 `docs/organize-go-live.md`。
 
@@ -201,6 +202,7 @@
 - **后端静态前缀与 vite proxy 同步列举** `/api` + `/images` + `/thumbs`（漏 `/thumbs` → dev 图片全裂、生产正常，极具迷惑性）。
 - **8000 常占** → `netstat -ano|findstr :8000` 拿 PID → `Stop-Process -Force`。
 - **Edit 工具对多行中文易报"内容不一致"** → 改用 Python `io.open(...).read().replace(old,new)` + `assert s.count(old)==1`。
+- **httpx 0.28.1 + 系统代理表含方括号 IPv6**（2026-11-28 实测）：Windows 注册表 NO_PROXY 含 `[::1]` 时，`httpx.Client()` 构造即抛 `InvalidURL: Invalid port ':1]'`（httpx 把它拼成 `all://*[::1]` 再解析）。凡是新建 `httpx.Client` 的代码都要像 `chat_service._http_client()` 一样做构造失败回退 `trust_env=False`；否则连请求都发不出去，表现为接口 500。
 - **`.ps1`/`.vbs` 须纯 ASCII**（中文注释 GBK 失败）；`.pyw` 无此坑。
 
 ## 附录 B：验证脚本清单（改对应模块后必跑）
@@ -219,25 +221,35 @@
 ### 后端 · 库存快照淘汰
 - `backend/jobs/verify_inventory_retention.py`（`python -m backend.jobs.verify_inventory_retention`）——**10 类**场景：报告日志 7 天保留、保留集判定（含落后店降级）、损坏文件不删、同店同日多文件不删、健康检查门控、执行后三集合相等、幂等、**中断自愈**（④-1/④-2 后崩溃重跑收敛）、dry-run 零副作用、VACUUM 回收磁盘。全程临时目录造 fixture，⛔ 不碰生产数据。
 
+### 后端 · POP 店铺库存（2026-11-27 新增，ADR-0030）
+- `python -m backend.jobs.verify_pop_inventory`（**38 断言**，临时库 + 临时源目录 + 临时图片目录）：POP 与自营文件识别互斥（自营 ETL 不摄入 `*POP*.xlsx`、POP ETL 只认 `*POP*.xlsx`）、POP 摄入幂等（二次导入 `changed=False` 且 `inventory_daily` 零写入）、主键 `(date, shop_code, warehouse_code, sku)` 无重复、按 SKU 分组 + 固定 7 城缺货补 0、图片命中（`/inv-pics/pop/<sku>.jpg`）与无图 SKU 不带 `pic`、四个只读端点 + 刷新端点的 `response_model` / OpenAPI 契约、阈值端点（`alert_thresholds_pop` 7 城 seed 默认 10、`GET /alerts/summary` 顺序 == `POP_CITIES`、`PUT /alerts/thresholds` UPSERT / 负数钳 0 / 非法城市码 422 / 未提交城市不动 / 不污染自营 `alert_thresholds`）。⚠️ 必须从仓库根以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。
+- `python -m backend.jobs.verify_pop_inventory_export`（**116 断言**，临时库 + 临时源目录 + 临时图片目录，2026-11-28 新增，ADR-0032）：POP 库存**导出端点** `GET /api/inventory-pop/export` —— 端点注册与响应头（xlsx media type / UTF-8 附件名 / `no-store`）、两个 sheet（按SKU / 按城市）的名称与顺序、表头与列序（9 身份列 + 城市 + 4 指标列）、身份列跨 7 城**合并**（合计行不并入）、每城小计与表尾总计、**数值逐格独立重算**（合计 / 小计 / 总计 == 库内真值之和，且两 sheet 交叉一致）、口径与 `/rows` 一致（同一筛选下 SKU 集合相同）、缺货补 0、筛选无匹配 ⇒ 404、非法 date ⇒ 400、只读隔离（导出前后全库表内容哈希不变）。⚠️ 必须从仓库根以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。
+
+### 后端 · 整站登录门（2026-11-28 新增，ADR-0035）
+- `python -m backend.jobs.verify_login`（**34 断言**，临时 auth.json + TestClient）：整站登录门——未配口令时 `/status` 报 `login_required=false`、数据 API 放行、`/login` 503；配口令后数据 API 无令牌 401（**带 `x-session-expired:1` 标记头**）、`/api/auth/` 前缀整体放行、错口令 401、对口令签发令牌；令牌 audience `jd-console-login|` 与 ops/brush 写令牌隔离；签名/过期畸形输入全 False；**改口令免重启**（现读 auth.json，旧令牌立即失效）；TTL env 优先 / 非法回退 / 下限 60。⚠️ 必须在 `import backend.*` 之前注入 `JD_DB_PATH` / `JD_AUTH_CONFIG_FILE` 指向临时目录，⛔ 不碰真实 auth.json / .env。变异测试已验证：改坏过期检查 → 脚本红 2 条。
+
 ### 后端 · 单元/纯函数测试（stdlib `unittest`，⛔ 无 pytest）
 - `backend/tests/test_alert_rules.py`：预警三档 / 可信销速三级估计 / 补货量。
 - `backend/tests/test_erp_map.py`：ERP 映射。
 - `backend/tests/test_inventory_api.py`：库存 API。**⚠️ 需真实 DB**，空库时大面积失败（`no such table: inventory_daily`）——那**不是**回归，是缺数据；跑前设 `JD_DB_PATH` 指向有数据的库。
 - `backend/tests/test_inventory_refresh.py`：库存刷新端点的**真删开关**（ADR-0028）——`?apply=true` 真删旧快照（源文件 + 入库行）、不带 apply 恒 dry-run、**双闸门**（env=on 但没带 apply 仍不删；env=off 即使带 apply 也不删）、响应带删除概要。⛔ 它会**真删文件**：fixture 全程在临时源目录 + 临时库上跑（monkeypatch `jobdb.DB_PATH` / `config.INVENTORY_SOURCE_DIR` / 图片目录），⛔ 不碰生产。
 - `backend/tests/test_workspace_cleanup.py`：工作区清理的纯判定（红线保护 / 年龄门槛 / keep_newest / 规则安全扫描，9 断言，全临时目录、不碰真实项目）。
-- 跑法（**必须在 `backend/` 目录下**）：`python -m unittest discover -s tests -v`（或指定单模块 `python -m unittest tests.test_alert_rules -v`）。⚠️ 2026-11-08 实测：从仓库根跑 `python -m unittest backend.tests.test_alert_rules` 会报 `ModuleNotFoundError: No module named 'jobs'`——测试模块内是 `from jobs.xxx import ...`，只有把 `backend/` 作为包根才解析得到；从 `backend/` 目录全量 discover 共 **187 个用例全绿**（早期文档记的 137 是只跑部分模块时的数字，已作废）。
+- 跑法（**必须在 `backend/` 目录下**）：`python -m unittest discover -s tests -v`（或指定单模块 `python -m unittest tests.test_alert_rules -v`）。⚠️ 2026-11-08 实测：从仓库根跑 `python -m unittest backend.tests.test_alert_rules` 会报 `ModuleNotFoundError: No module named 'jobs'`——测试模块内是 `from jobs.xxx import ...`，只有把 `backend/` 作为包根才解析得到；从 `backend/` 目录全量 discover 共 **187 个用例全绿**（早期文档记的 137 是只跑部分模块时的数字，已作废）→ **2026-11-28 实测 197 条全绿**（新增 AI 运营/刷单/POP 库存工具与 httpx 代理回退回归）。
+- `backend/tests/test_chat_*.py`（3 个套件）：对话配置掩码 / SSE 帧 / 工具派生口径与端点同源 / 零写库扫描 / markdown 渲染 / 报告导出。⚠️ 真实 `auth.json` 配了口令时，TestClient 请求会 401——各套件在 `setUpModule()` 里用 `mock.patch.dict` 把 `JD_AUTH_CONFIG_FILE` 指向读不出内容的临时目录、`JD_LOGIN_PASSWORD=""` 绕过登录门，⛔ 不读也不改生产 auth.json；新增接口测试模块照此范式写。
 
 ### 后端 · ops-daily 独立断言（⛔ 不用 pytest，独立 `__main__` 入口）
 - `python -m backend.jobs.verify_ops_daily`（**48 断言**，临时库）：表结构 / 指标字典 / 1564 行导入 / NULL 与 0 / 8-9 月源真值重算 / 10 月假零 / 幂等 / 增删改查与人工保护 / 删除墓碑 / 受保护表指纹与回滚 / 畸形源文件。样本行按数值定位（`ABS(...)<1e-6`）或 `WHERE date=... LIMIT 1` 动态取，⛔ 不硬编码店铺名。
 - `python -m backend.jobs.verify_ops_daily_api`（**63 断言**，TestClient 真发请求）：`/meta` 字典 24 项、`shop_type_by_shop` 覆盖库内全部店铺且与库内 `GROUP BY shop / MIN(shop_type)` 独立重算逐项一致、`shop_types` 来自库内 `DISTINCT`、默认页大小 50、未知 `shop_type` 返回 200 + `total=0`（⛔ 不写死 `self/pop` 白名单）、三条件筛选与 DB 直查一致、派生 `SUM/SUM` 独立重算（**必须带与接口同一个 WHERE**，2026-11-24 补：漏了它就一直拿全库合计比筛选区间结果，靠「语料恰好等于区间」假绿了两个月）、`monthly` 全库月份口径、字典驱动新增项 0 改码出列、`response_model` 与 OpenAPI、10 张表只读隔离、D14 的 `day_count` 独立重算 / 全部店铺时 ≠ total / 单店时 == total（3 条）。⚠️ 必须从**仓库根**以 `-m` 形式跑；直接跑文件路径会 `ModuleNotFoundError`。🔴 **语料基线一律现取**（2026-11-24 改）：行数 / 店数 / 首末日期 / 月份集合全部从 `ops_shop_daily` 查，⛔ 不再写死「1564 行 / 17 店 / 8~10 月」——那种常量每加一个月报就集体变红，红海里分不清真回归和数据增长。本脚本只管**接口层契约**；「源 JSON → 库」的数据真相由下一条负责。
 - `.scratch/ops-daily/verify_month_sync.py <YYYY-MM> ...`（2026-11-24 新增，同步新月份后必跑）：**独立实现**一套极简源文件解析（⛔ 不复用 `ops_daily.parse_monthly_file`），与该月 `ops_shop_daily` 逐格比对 19 个原子列（含 NULL 语义），再打印月度合计三档供人工对账。实测 527 行 × 19 列 = 10013 格；跑 2026-08 能复现 SPEC 记录的 265.37 / 168.46 / 96.90 万 ⇒ 证明它不是空转。另含一条覆盖断言在 `verify_ops_daily_api` 里：月报目录里有的月份，库里必须有。
-- `python -m backend.jobs.verify_ops_daily_write_api`（**89 断言**，临时库 + TestClient，2026-11-09 新增、11-10 由 77 增至 89，见 ADR-0022）：一次密码 / 令牌 / 过期 / 未配置即禁用、**本地 `.env` 配置文件读取（含改文件即时生效 / 环境变量优先 / 文件缺失 503）**、**令牌有效期 5 小时默认与 `.env` 可配（环境变量优先 / 非法值容错 / 60 秒下限 / `expires_at` 与 `ttl_seconds` 同一次求值）**、原子列白名单与派生列拒绝、`is_manual=1` 与删除墓碑、变更号单调递增与 409 乐观锁、受保护表指纹零变化、`/data` 下发 `id` 与 `revision`、新端点 `response_model` 与 OpenAPI。⚠️ 环境变量在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量），`JD_OPS_PASSWORD_FILE` 也指向临时文件，全程 ⛔ 不碰生产库与真实 `.env`。同样必须从仓库根以 `-m` 形式跑。
+- `python -m backend.jobs.verify_ops_daily_write_api`（**88 断言**，临时库 + TestClient，2026-11-09 新增、11-10 由 77 增至 89、11-28 收敛 auth.json 后 88，见 ADR-0022）：一次密码 / 令牌 / 过期 / 未配置即禁用、**auth.json 口令读取（含改文件即时生效 / 环境变量优先 / 文件缺失 503 / 空字符串不算口令）**、**令牌有效期 5 小时默认与 auth.json 可配（环境变量优先 / 非法值容错 / 60 秒下限 / `expires_at` 与 `ttl_seconds` 同一次求值）**、原子列白名单与派生列拒绝、`is_manual=1` 与删除墓碑、变更号单调递增与 409 乐观锁、受保护表指纹零变化、`/data` 下发 `id` 与 `revision`、新端点 `response_model` 与 OpenAPI。⚠️ 环境变量在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量），`JD_AUTH_CONFIG_FILE` 也指向临时文件，全程 ⛔ 不碰生产库与真实 `auth.json`。同样必须从仓库根以 `-m` 形式跑。
 - `python -m backend.jobs.verify_ops_daily_export`（**77 断言**，临时库 + TestClient + openpyxl 读回，2026-11-26 新增，ADR-0029）：`GET /api/ops-daily/export`——layout 解析（未知指标 / 重复去重 / 空组丢弃 / 超长 / 非法 JSON 全报错）、类型中文映射与未知类型回显、三段数字格式（金额 / 计数 / 百分比）、文件名、OpenAPI 参数、xlsx 响应头（media type / UTF-8 文件名 / `no-store` / `X-Export-Rows` / `X-Export-Columns`）、双层表头（固定列纵向合并 / 组名横向合并 / **单列组不写单格合并区** / 富文本单位 / 派生批注）、真数字 + 数字格式、缺失 `--` 与真实 0 分离、日期文本格式、行序 / 列序、店铺与类型筛选、空区间 ⇒ 200 仅表头、非法日期 / 倒挂 / 非法 layout ⇒ 400、缺 layout ⇒ 422、导出前后全库 sha256 一致（**只读隔离**）。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` 必须在 `import backend.*` 之前注入临时目录；openpyxl 读回须 `rich_text=True` 才能验富文本表头，⛔ 只断言文件非空。
+- `python -m backend.jobs.verify_ops_daily_daily`（**67 断言**，临时库 + 临时源目录，2026-11-28 新增，ADR-0033）：日报 ETL（`ops_daily_daily.py`）——字段映射（POP 15 / 自营 10 字段 → 19 原子列逐格断言）、**按列合并**（日报缺的赔付/补单列不抹成 NULL）、**空值/占位符与脏值不覆盖月报已定稿值**、幂等（同文件二次导入跳过、表内容哈希不变）、缺文件容错、异常记录（未知字段 / 脏值 / 顶层键日期不符）、人工行不被覆盖、墓碑跳过、受保护表（daily_detail）指纹一致、只认 `YYYY-MM-DD` 文件名（月报与杂项 json 被排除）。⚠️ 必须从仓库根以 `-m` 形式跑。
+- `python -m backend.jobs.verify_ops_daily_refresh`（**32 断言**，临时库 + 临时源目录，2026-11-28 新增，ADR-0034）：`POST /api/ops-daily/refresh`——端点注册与 `response_model`（OpsDailyRefreshResult）、月报/日报目录都缺 ⇒ `ok=false` 不 500、首次导入的月报/日报文件数与行数、`changed`（表指纹判定）与 `data_through`、二次导入幂等（`changed=false` 且表内容哈希不变）、人工行不被源表覆盖、墓碑行不复活 / 撤销后恢复、进程内锁忙 ⇒ 503、坏日报文件进 `warnings` 不抛 500、刷新结果与只读 `/meta` 同源、6 张受保护表全程零变化。⚠️ 必须在 `import backend.*` 之前把 `JD_DB_PATH` / `JD_DATA_DIR` / `JD_OPS_DAILY_DIR` / `JD_OPS_DAILY_DAILY_DIR` 注入临时目录；⛔ 不碰生产库。
 
 ### 后端 · 刷单（补单）模块独立断言（2026-11-25 新增，ADR-0025）
 - `python -m backend.jobs.verify_brush_order`（**69 断言**，临时库 + 临时坏样本 fixture）：4 张 `brush_*` 表结构与 `order_no` 唯一 / 告警 `level` CHECK、日期与订单号归一化（Excel 序列号、串日期补年、浮点订单号）、解析边界（重复表头、合计行、空行、文件内重复）、**列名别名照常入库并落 `info` 告警**（即需求要的「单独提醒」）、付款明细交叉核对（吻合不报 / 缺组不报 / 值不等报 `error`）、非法月份目录 ⇒ `error` + 整体跳过、幂等（二次导入 `changed=0`、全表内容哈希不变、告警不累积）、`is_manual=1` 不被覆盖、墓碑（删后不复活 / 撤销后下次导入恢复）、受保护表指纹变化 ⇒ 抛错回滚、真源目录只读勾稽。⚠️ 全程临时目录建库，真源目录**只读**，⛔ 不写生产 `app.db`。
 - `python -m backend.jobs.verify_brush_order_api`（**128 断言**，TestClient；2026-11-26 加导出端点后 +1）：只读四端点契约——整组不跨页、`page_start_index`（🔴 **1 起**，越界空页返 0；分页基线用**手工推演的页表** `EXPECT_PAGES`，⛔ 再实现一遍贪心算法，否则贪心写错两边一起错）、组汇总 = 筛选范围内全量（⛔ 页内求和）、KPI 独立重算、NULL/0 分离、参数校验、`response_model`/OpenAPI、6 张受保护表 + 4 张 brush 表逐表 sha256 前后一致（**只读隔离**）。
-- `python -m backend.jobs.verify_brush_order_write_api`（**62 断言**，临时库 + 临时口令文件）：未配口令 ⇒ 503 且 `/write-status` 报 `write_enabled=False`、口令错 ⇒ 401、**ops 令牌与刷单令牌互不通用**（正反两个方向都验：受众前缀 `"jd-brush-write|"` vs `"jd-ops-daily-write|"`）、422 逐字段报错、新增行 `is_manual=1` 且紧接着重导入不被覆盖、删除 ⇒ 行消失 + 墓碑登记 + 重导入不复活 + 重复删 404、撤销墓碑 ⇒ 下次导入恢复、写后只读 `/data` 立刻可见。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` / `JD_OPS_PASSWORD_FILE` 必须在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量，事后改无效）。
+- `python -m backend.jobs.verify_brush_order_write_api`（**62 断言**，临时库 + 临时 auth.json）：未配口令 ⇒ 503 且 `/write-status` 报 `write_enabled=False`、口令错 ⇒ 401、**ops 令牌与刷单令牌互不通用**（正反两个方向都验：受众前缀 `"jd-brush-write|"` vs `"jd-ops-daily-write|"`）、422 逐字段报错、新增行 `is_manual=1` 且紧接着重导入不被覆盖、删除 ⇒ 行消失 + 墓碑登记 + 重导入不复活 + 重复删 404、撤销墓碑 ⇒ 下次导入恢复、写后只读 `/data` 立刻可见。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` / `JD_AUTH_CONFIG_FILE` 必须在 `import backend.*` **之前**注入临时目录（`config.DB_PATH` 是导入期常量，事后改无效）。
 - `python -m backend.jobs.verify_brush_order_refresh`（**35 断言**，临时库 + 临时源目录）：`POST /api/brush-order/refresh` 的 `response_model` / OpenAPI 注册、源目录缺失 ⇒ `ok=false` 不 500、首次导入的 `files/rows/changed/data_through`、二次导入幂等（`changed=0` 且表内容哈希不变）、人工行不被源表覆盖、墓碑行不复活 / 撤销后恢复、进程内锁忙 ⇒ 503、非法月份目录进 `warnings`、刷新结果与只读 `/meta` 同源、6 张受保护表零变化。⚠️ 同样必须在 `import backend.*` 之前把 `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` 注入临时目录；⛔ 不碰生产库。
 - `python -m backend.jobs.verify_brush_order_export`（**50 断言**，2026-11-26 新增，ADR-0027）：按月 / 按年导出 `GET /api/brush-order/export`——`period` 解析（`YYYY-MM` / `YYYY`、月份越界、闰年 2 月）、3 个 sheet 的名称与顺序、Sheet1 序号连续 / 订单号与日期写文本 / NULL 与 0 分离 / 表尾总计、Sheet2/3 的组头 / 小计 / 总计（**小计 == 组内全量**）、店铺筛选、年边界、空期间 ⇒ 404、四种非法期间 ⇒ 400、OpenAPI 注册（`response_model` 不适用二进制流，改验参数集合）、6 张受保护表 + 4 张 brush 表前后 sha256 一致（**只读隔离**）。⚠️ `JD_DB_PATH` / `JD_DATA_DIR` 必须在 `import backend.*` 之前注入临时目录；openpyxl 读回工作簿核对，⛔ 只断言文件非空。
 - ⚠️ 夜链环节**不在上述脚本里**：`scripts/refresh_data.py` 的刷单步骤失败只写一行 `BRUSH FAIL` 到 `logs/refresh.log`，**退出码仍由主链决定**（ADR-0025 决策 9）。排障时 ⛔ 只看退出码会以为「导入成功」，必须 grep 这行。
@@ -246,10 +258,14 @@
 - 改完必跑：`python -c "from backend.app.main import app"`（真导入，抓 `NameError` 类导入期错误；`py_compile` 查不出）。
 
 ### 前端 · 纯函数断言（`.mjs`，已并入 `npm run verify`）
+- `npm run verify:login` → `verify_login.mjs`（**43 断言**，2026-11-28 新增，ADR-0035）：整站登录门判定层——`shouldAttachToken`（只给 /api/* 且排除 /api/auth/ 前缀，防 `/apiary` 前缀误判）、`shouldRedirectOn401`（只认后端会话过期头 `x-session-expired:1` 的 401，写令牌 401 无此头不误踢）、`parseLoginError`（401/503/网络三态与文案）、门控标志默认值与置位、`buildLoginRedirect`（编码回跳地址）、`resolveRedirectTarget`（防开放重定向：协议相对/绝对/非字符串回落根）、`formatTtl`（小时/分钟回显，null/负数空串）。
 - `npm run verify:tokens` → `verify_text_tokens.mjs`：最浅文字可读性 / 令牌单调性 / 禁手写浅灰（纯静态，**不需 8000**）。
-- `npm run verify:chat` → `verify_chat.mjs`：AI 对话纯函数层——SSE 帧切分与解析、会话历史增删（不存在 id 幂等）、上下文裁剪 `CONTEXT_MESSAGE_LIMIT`、标题生成、停止标记、模型名归一（纯静态，不需 8000）。
+- `npm run verify:chat` → `verify_chat.mjs`：AI 对话纯函数层——SSE 帧切分与解析、会话历史增删（不存在 id 幂等）、上下文裁剪 `CONTEXT_MESSAGE_LIMIT`、标题生成、停止标记、模型名归一、**14 个查询工具的中文标签映射与未知工具回退**（纯静态，不需 8000）。
 - `npm run verify:delta` → `verify_compare_delta.mjs`：环比 `compareDelta` 的单位 / 方向色 / 反转 / 降级 / epsilon，`kpiValueOf`（退货率分母为 0 ⇒ `null`）。
 - `npm run verify:helpers` → `verify_structure_helpers.mjs`：结构区共用纯函数 `withBarWidth`（空表、最大值满格、原字段保留）。
+- `npm run verify:pager` → `verify_pager.mjs`：分页条折叠页码纯函数 `foldPageItems`（单页 / 两页 / 差 1 页补出中间页 / 首页末段折叠 / 中段短序列全量 / 两端折叠当前页邻页恒显 / 大页码折叠；自营库存矩阵与 POP SKU 明细共用，2026-11-28 从自营内联 `pageItems` 抽出）。
+- `npm run verify:pop` → `verify_pop_threshold.mjs`：POP 库存预警判定 `popBelowThreshold`（可售 < 阈值 → 预警两档；边界相等不含、阈值 0 = 不检测恒不预警、断货 / 负可售归预警；2026-11-28 新增，驱动 POP 明细可售列与覆盖矩阵着色）。
+- `npm run verify:pop-export` → `verify_pop_export.mjs`（**23 断言**，2026-11-28 新增，ADR-0032）：POP 库存导出的判定层——文件名规则 `popExportFilename`（与后端 `filename_for` 同规则）、禁用判定 `popExportDisabled`（加载中 / 导出中 / 无数据三态）、错误分类 `popExportErrorMessage`（**404 = 无数据**与真失败分开说；⛔ 状态码只匹配行首，编号里的「404」不误判成无数据）。
 - `npm run verify:index` → `verify_check_index.mjs`：**验证脚本索引一致性**——磁盘上每个 `verify_*` 都登记在本附录、本附录与 `verification-gaps.md` 引用的脚本都还存在、标「已并入 / 未并入 `npm run verify`」的段落与 `package.json` 对得上、npm 链指向的文件没被改名。2026-11-26 加：本手册自记过两轮索引漂移（见 gaps 表 L101 那段），约定靠人记一定再漂，所以做成断言（纯静态，不需 8000）。
 - `npm run verify:month` → `verify_month_compare.mjs`：月份对比口径（需 8000 在跑）。
 - `npm run verify:agg` → `verify_agg.mjs`：聚合断言（需 8000 在跑）。
@@ -266,6 +282,8 @@
 - `verify_brush_refresh.mjs`：刷单页「刷新数据」按钮的端到端回归（按钮在页头 `.meta` 右侧同行 / 描边蓝 / 运行中禁用与旋转 / 成功胶囊 / 真的发出 POST 且 200 / 重拉 `/meta` / 表格仍有数据且「数据截至」有效 / 概览 Tab 共用同一按钮且可再次刷新）。需**独立测试后端在 8013** + `npm install --no-save playwright`（系统 Edge channel）+ `JD_DB_PATH` / `JD_DATA_DIR` / `JD_BRUSH_ORDER_DIR` 指向临时目录（⛔ 会真触发刷单摄入，⛔ 不可对生产库跑）；截图落 `.scratch/shuadan/shots/`。脚本自身头部有运行前提说明，未接入 `npm run verify` 是因为需要额外依赖与独立端口。
 - `verify_brush_sticky.mjs`：刷单明细表吸顶回归（表头/组名行停靠线 == 工具条与 `.main` padding 的**实测值**、换组后旧组名不残留、字号缩放与窄屏换行自动跟随、`border-collapse` 必须是 separate、概览视图工具条同样贴合不留缝）。需 8000 在跑（走 `frontend/dist`，改完先 `npm run build`）+ `npm install --no-save --no-package-lock playwright`，再 `node verify_brush_sticky.mjs`；截图落 `.scratch/shuadan/shots/`。只读页面，不写库。
 - `verify_brush_cols.mjs`：刷单明细表列结构与列宽回归（「合计」列存在且 == 金额 + 佣金、明细行与汇总行同口径、每行单元格数 == 表头列数（加列时 colspan 最易漏）、富余空间不被店铺列独吞、字号 1.3 与 840 窄屏下订单号完整且表格不顶穿卡片边框、订单号比正文更大更深）。需 8000 在跑 + playwright（同上）；截图落 `.scratch/shuadan/shots/cols-*.png`。只读页面，不写库。
+- `verify_inventory_sys_switch.mjs`（2026-11-28 新增）：库存页「自营库存 / POP 库存」切换的端到端回归（**19 项**：默认进自营页数据正常 / `?sys=pop` 直入 POP 正常 / **POP→自营后自营表格真的出数据且骨架屏消失** / **切回自营确实重新发了自营接口** / 自营→POP 后 POP 仍正常 / 连续来回切换稳定 / **两套系统店铺筛选互不污染且切回后筛选保留** / **`?sys=pop` 刷新后仍停在 POP** / **`history.state` 完好**）。需 8000 在跑（走 `frontend/dist`，改完先 `npm run build`）+ `npm install --no-save --no-package-lock playwright`；截图落 `.scratch/inv-sys-switch/`。⛔ 只读页面、只发 GET，**绝不点「刷新库存数据」**（ADR-0028 起刷新会真删旧快照）。它守的是「切换后自营页停在骨架屏无数据」这个真 bug（根因：自营数据加载挂在父组件 `onMounted` 上，而切换只换 `v-if` 分支、父组件不重挂 ⇒ `onMounted` 不二次触发）。
+- `verify_pop_export_browser.mjs`（2026-11-28 新增，ADR-0032）：POP 库存页「导出 XLSX」按钮的端到端回归（**12 项**：按钮可见且文案是「导出 XLSX」 / 有数据时可点 / **筛选无匹配时按钮禁用且给出原因提示** / 还原筛选后恢复可点 / **点击真的发生下载** / **下载文件名 = `POP库存_<日期>.xlsx`** / 文件非空 / 成功提示可见且含文件名与 SKU 数 / **控制台零 error**）。需**独立测试后端在 8013** 跑（`JD_DB_PATH` / `JD_INVENTORY_DIR` / `JD_INV_PIC_DIR` 指向隔离库，先跑 `.scratch/pop-export/seed_browser_db.py` 造 3 个 SKU × 7 城样本）+ `npm install --no-save --no-package-lock playwright`（系统 Edge channel）；下载文件与截图落 `.scratch/pop-export/shots/`。⛔ 只读页面、只发 GET，**绝不点「刷新 POP 库存」**（那会真触发摄入）。⚠️ 隔离库要建**全套 schema**（含 `daily_detail` 且塞几行）：页面首屏会拉 `/api/manifest`，缺表 ⇒ 500、空表 ⇒ 404（都是设计行为），会在控制台留 error 污染「控制台零 error」那条断言。
 - `verify_brush_export.mjs`（2026-11-26 新增，ADR-0027）：刷单明细导出端到端——导出按钮可点、弹窗默认「最新月 · 全部店铺」、点击真的触发下载且文件名 `刷单数据_2026-11.xlsx`、成功 toast、重开弹窗回到默认值、切「按年」+ 下拉选单店后文件名 `刷单数据_2026年.xlsx`、控制台零 error、按钮视觉契约（28px / 白底蓝字 / 浅蓝描边 / 悬停淡蓝填充）。需**独立测试后端在 8013** + 隔离库（先跑 `.scratch/shuadan/seed_export_browser_db.py` 造跨月/跨年样本）+ `npm install --no-save --no-package-lock playwright`；下载的 xlsx 内容用 `.scratch/shuadan/check_downloaded_xlsx.py` 逐格核对（3 sheet / 组小计 / NULL 留白），⛔ 只看下载成功。只读页面，不写库；截图与下载落 `.scratch/shuadan/shots/`。
 
 ### 已删除（勿引用）

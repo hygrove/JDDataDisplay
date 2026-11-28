@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+import os
+
 import hashlib
 import sqlite3
 import sys
@@ -29,6 +31,13 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from backend.app import brush_order_api
+# 登录门（ADR-0035）旁路：本脚本只验只读契约/ETL，不需要登录门；把口令配置指向
+# 不存在的临时文件 ⇒ read_config() 返回 {} ⇒ needs_session() 恒 False（⛔ 不碰真实 auth.json）。
+os.environ.pop("JD_LOGIN_PASSWORD", None)
+os.environ["JD_AUTH_CONFIG_FILE"] = os.path.join(
+    tempfile.mkdtemp(prefix="jd-noauth-"), "auth.json"
+)
+
 from backend.app.main import app
 from backend.jobs import brush_order
 from backend.jobs import config as job_config

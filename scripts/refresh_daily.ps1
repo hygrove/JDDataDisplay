@@ -1,5 +1,5 @@
 # JD Visualization - daily data refresh (Windows launcher).
-# Called by scheduled task JDViz_DailyRefresh at 20:15 daily.
+# Called by scheduled task JDViz_DailyRefresh daily (time in schedule.config.ps1).
 #
 # This file is a THIN launcher on purpose: it only resolves which python to use and
 # then runs scripts/refresh_data.py, which holds all the real (cross-platform) logic.

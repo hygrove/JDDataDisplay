@@ -12,6 +12,8 @@ import {
   newConversation,
   normalizeModel,
   stoppedContent,
+  toolLabel,
+  TOOL_LABELS,
   STOPPED_MARKER,
   CONTEXT_MESSAGE_LIMIT,
   MAX_CONVERSATIONS,
@@ -279,6 +281,26 @@ eq(d3.activeId, null, "del: 删空后 activeId null");
 const d4 = deleteConversation(delBase, "nope");
 eq(d4.conversations.length, 3, "del: 不存在 id 幂等，列表不变");
 eq(d4.activeId, "x1", "del: 不存在 id activeId 不变");
+
+// ---------- 工具中文标签（toolLabel） ----------
+
+// 后端 14 个查询工具必须全部有映射：漏一个 = 查数状态行直接露英文工具名
+const EXPECT_TOOLS = [
+  "pop_module_summary", "pop_rows", "pop_spu_analysis",
+  "inventory_summary", "inventory_rows", "inventory_restock", "inventory_alerts",
+  "ops_daily_summary", "ops_daily_rows",
+  "brush_order_summary", "brush_order_rows",
+  "pop_inventory_summary", "pop_inventory_rows", "pop_inventory_alerts",
+];
+eq(Object.keys(TOOL_LABELS).sort(), [...EXPECT_TOOLS].sort(), "label: 14 个工具全部映射");
+for (const name of EXPECT_TOOLS) {
+  ok(typeof TOOL_LABELS[name] === "string" && TOOL_LABELS[name] !== name, `label: ${name} 有中文标签`);
+}
+eq(toolLabel("ops_daily_summary"), "店铺运营汇总", "label: 运营汇总");
+eq(toolLabel("brush_order_rows"), "刷单台账", "label: 刷单台账");
+eq(toolLabel("pop_inventory_alerts"), "POP 库存告急", "label: POP 库存告急");
+eq(toolLabel("future_tool"), "future_tool", "label: 未知工具原样返回（不空白）");
+eq(toolLabel(""), "", "label: 空工具名不炸");
 
 console.log(`\nchat 断言：${pass} 通过，${fail} 失败`);
 if (fail > 0) process.exit(1);

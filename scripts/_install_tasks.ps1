@@ -1,10 +1,12 @@
 $root = Split-Path $PSScriptRoot -Parent
+# Single source of truth: change $RefreshAt in schedule.config.ps1 only.
+. (Join-Path $PSScriptRoot "schedule.config.ps1")
 $log = Join-Path $PSScriptRoot "_task.txt"
 function Log($m){ [System.IO.File]::AppendAllText($log, $m + [Environment]::NewLine, [System.Text.Encoding]::UTF8) }
 Log("start")
 try {
   $act1 = New-ScheduledTaskAction -Execute "PowerShell.exe" -Argument " -ExecutionPolicy Bypass -File `"$root\scripts\refresh_daily.ps1`""
-  $trig1 = New-ScheduledTaskTrigger -Daily -At "20:15"
+  $trig1 = New-ScheduledTaskTrigger -Daily -At $RefreshAt
   $prin1 = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
   $set1 = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
   Register-ScheduledTask -TaskName "JDViz_DailyRefresh" -Action $act1 -Trigger $trig1 -Principal $prin1 -Settings $set1 -Force -ErrorAction Stop

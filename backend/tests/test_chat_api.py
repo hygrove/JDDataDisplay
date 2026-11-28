@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -33,6 +34,22 @@ from backend.app.main import app  # noqa: E402
 # 三个环境变量在测试里统一置空（load 里 strip 后为 falsy → 回退默认值），
 # 防止开发者本机的真实配置泄进测试断言。
 _ENV_EMPTY = {k: "" for k in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL")}
+
+# 整站登录门（ADR-0035）绕过：本套件只测 AI 对话，真实 auth.json 配了口令会把
+# 所有 TestClient 请求挡成 401。把 auth 配置指到**读不出内容的临时目录** ⇒
+# 登录门视为未配置、请求放行。⛔ 不读也不改生产 auth.json。
+_LOGIN_BYPASS = mock.patch.dict(
+    os.environ,
+    {"JD_AUTH_CONFIG_FILE": tempfile.gettempdir(), "JD_LOGIN_PASSWORD": ""},
+)
+
+
+def setUpModule() -> None:
+    _LOGIN_BYPASS.start()
+
+
+def tearDownModule() -> None:
+    _LOGIN_BYPASS.stop()
 
 
 class _TmpConfig:
@@ -495,6 +512,26 @@ class TestMarkdownRender(unittest.TestCase):
         # html 通道默认关闭：脚本被转义，v-html 安全底线
         html = svc.render_markdown("<script>alert(1)</script>")
         self.assertNotIn("<script>", html)
+
+
+class TestHttpClientFallback(unittest.TestCase):
+    """httpx 客户端构造：系统代理表损坏时退回直连（2026-11-28 本机事故回归）。"""
+
+    def test_falls_back_when_system_proxy_invalid(self):
+        # 模拟 Windows 注册表 NO_PROXY 含 "[::1]" 时 httpx 0.28.1 的 InvalidURL
+        fake_client = mock.Mock()
+        with mock.patch.object(
+            svc.httpx, "Client", side_effect=[svc.httpx.InvalidURL("bad"), fake_client]
+        ) as patched:
+            client = svc._http_client(svc.httpx.Timeout(1.0))
+        self.assertIs(client, fake_client)
+        # 第二次构造必须显式关闭环境代理，否则还是同一个坑
+        self.assertIs(patched.call_args.kwargs.get("trust_env"), False)
+
+    def test_client_constructs_in_this_environment(self):
+        # 健康环境直接成功；本机（注册表 [::1]）走降级分支也必须构造成功
+        with svc._http_client(svc.httpx.Timeout(1.0)) as client:
+            self.assertIsInstance(client, svc.httpx.Client)
 
 
 if __name__ == "__main__":

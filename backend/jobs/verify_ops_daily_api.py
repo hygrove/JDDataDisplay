@@ -12,11 +12,15 @@
 行数 / 店数 / 首末日期 / 月份集合全部从 `ops_shop_daily` 现取，接口值与直查 SQL 比对；
 「源 JSON → 库」的数据真相由 `.scratch/ops-daily/verify_month_sync.py`（独立解析、
 逐格比对）负责，两者缺一层就有一类事故没人拦。另加一条覆盖断言：月报目录里有的
-月份，库里就必须有，直接拦「新月份忘了同步」。
+月份，库里就必须有，直接拦「新月份忘了同步」。⚠️ 是**子集**而非相等：日报 ETL
+（ADR-0033）会把「当月」写进库，而月报目录只有**已完结**月份的文件 ⇒ 库可比目录
+多出当前月份，相等断言会被它误判成红。
 
 运行：``./.venv/Scripts/python.exe -m backend.jobs.verify_ops_daily_api``
 """
 from __future__ import annotations
+
+import os
 
 import calendar
 import hashlib
@@ -28,6 +32,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+
+# 登录门（ADR-0035）旁路：本脚本只验只读契约/ETL，不需要登录门；把口令配置指向
+# 不存在的临时文件 ⇒ read_config() 返回 {} ⇒ needs_session() 恒 False（⛔ 不碰真实 auth.json）。
+os.environ.pop("JD_LOGIN_PASSWORD", None)
+os.environ["JD_AUTH_CONFIG_FILE"] = os.path.join(
+    tempfile.mkdtemp(prefix="jd-noauth-"), "auth.json"
+)
 
 from backend.app.main import app
 from backend.jobs import config as job_config
@@ -156,8 +167,8 @@ def main() -> int:
     check(len(meta.get("shops", [])) == corpus["shops"], f"筛选项覆盖库内全部 {corpus['shops']} 个店铺")
     check(meta.get("total_rows") == corpus["rows"], f"meta.total_rows == 库内 COUNT(*) {corpus['rows']}")
     check(
-        corpus_months == source_months,
-        f"库内月份集合 == 月报目录月份集合（{corpus_months}）⇒ 新增月份不会被漏同步",
+        set(source_months) <= set(corpus_months),
+        f"月报目录里的月份都在库内（库 {corpus_months} / 目录 {source_months}）⇒ 新增月份不会被漏同步",
     )
 
     # 2026-11-08 D9：店铺 → 类型映射，供筛选下拉的分组 / 徽章 / 底色。

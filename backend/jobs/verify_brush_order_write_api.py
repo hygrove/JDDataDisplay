@@ -4,7 +4,7 @@
 运行：仓库根 ``./.venv/Scripts/python.exe -m backend.jobs.verify_brush_order_write_api``
 
 隔离手段：在 ``import backend.*`` **之前**把 ``JD_DB_PATH`` / ``JD_DATA_DIR`` /
-``JD_BRUSH_ORDER_DIR`` / ``JD_OPS_PASSWORD_FILE`` 全部指向临时目录——
+``JD_BRUSH_ORDER_DIR`` / ``JD_AUTH_CONFIG_FILE`` 全部指向临时目录——
 ``config.DB_PATH`` 是导入期常量，事后改环境无效（``ops_daily_write_api`` 同口径）。
 
 覆盖工单 05 的验收清单：
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -37,7 +38,7 @@ _TMP = tempfile.mkdtemp(prefix="brush_write_verify_")
 os.environ["JD_DATA_DIR"] = os.path.join(_TMP, "data")
 os.environ["JD_DB_PATH"] = os.path.join(_TMP, "data", "app.db")
 os.environ["JD_BRUSH_ORDER_DIR"] = os.path.join(_TMP, "src")
-os.environ["JD_OPS_PASSWORD_FILE"] = os.path.join(_TMP, "brush-test.env")
+os.environ["JD_AUTH_CONFIG_FILE"] = os.path.join(_TMP, "brush-test-auth.json")
 os.environ.pop("JD_OPS_WRITE_PASSWORD", None)
 os.environ["JD_OPS_TOKEN_TTL"] = "7200"
 
@@ -53,7 +54,7 @@ from backend.jobs import config, ops_daily  # noqa: E402
 BASE = "/api/brush-order"
 PASSWORD = "影刀写口令2026"
 SRC = Path(os.environ["JD_BRUSH_ORDER_DIR"])
-ENV_FILE = Path(os.environ["JD_OPS_PASSWORD_FILE"])
+AUTH_FILE = Path(os.environ["JD_AUTH_CONFIG_FILE"])
 DETAIL_HEADER = ["序号", "日期", "店铺", "订单", "金额", "佣金", "小计"]
 PAYMENT_HEADER = ["日期", "店铺", "金额", "佣金", "小计"]
 # 真实京东订单号是 16 位数字，夹具必须照实写：API 的 ``^\\d{6,20}$`` 会把「2001」
@@ -142,12 +143,12 @@ def brush_state() -> dict[str, str]:
         }
 
 
-def set_env_file(text: str | None) -> None:
-    """写（或删除）临时口令配置文件；``None`` 表示文件不存在 ⇒ 口令未配置。"""
-    if text is None:
-        ENV_FILE.unlink(missing_ok=True)
+def set_auth_file(data: dict | None) -> None:
+    """写（或删除）临时 auth.json；``None`` 表示文件不存在 ⇒ 口令未配置。"""
+    if data is None:
+        AUTH_FILE.unlink(missing_ok=True)
         return
-    ENV_FILE.write_text(text, encoding="utf-8")
+    AUTH_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def auth(client: TestClient) -> str:
@@ -202,7 +203,7 @@ def main() -> int:
     state0 = protected_state()
 
     print("\n[1] 未配置口令 ⇒ 503（⛔ 静默放开）")
-    set_env_file(None)
+    set_auth_file(None)
     check(client.get(f"{BASE}/write-status").json()["write_enabled"] is False,
           "/write-status write_enabled=False")
     check(client.post(f"{BASE}/auth", json={"password": PASSWORD}).status_code == 503,
@@ -214,7 +215,7 @@ def main() -> int:
           "DELETE /tombstones 未配口令 ⇒ 503")
 
     print("\n[2] 口令换取令牌")
-    set_env_file(f"# 注释行\nJD_OPS_WRITE_PASSWORD={PASSWORD}\nJD_OPS_TOKEN_TTL=3600\n")
+    set_auth_file({"write_password": PASSWORD, "write_token_ttl_seconds": 3600})
     check(client.post(f"{BASE}/auth", json={"password": "错的"}).status_code == 401,
           "口令错误 ⇒ 401")
     # compare_digest 对 str 只支持 ASCII：非 ASCII 口令若不走 bytes 会抛 TypeError ⇒ 500
@@ -385,10 +386,10 @@ def main() -> int:
     ref = spec[f"{BASE}/rows"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     check(ref.endswith("BrushWriteOut"), "POST /rows 200 绑定 BrushWriteOut")
     # 鉴权必须在业务校验之前：⛔ 未登录时泄露「该订单号已存在」这类数据事实
-    set_env_file(None)
+    set_auth_file(None)
     r = client.post(f"{BASE}/rows", json={"order_no": O2, "date": "2026-11-20", "shop": "乙店"})
     check(r.status_code == 503, "口令撤掉后连重复订单号也只会 503（鉴权前置）")
-    set_env_file(f"JD_OPS_WRITE_PASSWORD={PASSWORD}\n")
+    set_auth_file({"write_password": PASSWORD})
     check(client.post(f"{BASE}/rows", json={"order_no": O2, "date": "2026-11-20", "shop": "乙店"}).status_code == 401,
           "有效口令但无令牌 ⇒ 401（同样先于查重）")
     check(client.post(f"{BASE}/rows", headers=hdr(auth(client)),

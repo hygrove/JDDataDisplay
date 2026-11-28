@@ -10,6 +10,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useModuleStore } from "../stores/module";
 import { useMetricsStore } from "../stores/metrics";
+import { useUiStore } from "../stores/ui";
 import { getMetric, metricsOf, METRICS, type MetricFormat } from "../metrics";
 import { exportModuleXlsx, type ExportMetricSpec } from "../api";
 import { fmtBy } from "../modules";
@@ -21,6 +22,7 @@ import ModuleSummaryPanel from "../components/ModuleSummaryPanel.vue";
 const props = defineProps<{ moduleId: string }>();
 const store = useModuleStore();
 const metricsStore = useMetricsStore();
+const ui = useUiStore();
 const route = useRoute();
 const router = useRouter();
 
@@ -28,15 +30,45 @@ const router = useRouter();
 //   ?bare=1      只渲染一个空白诊断页（不初始化 store / 不挂网格）
 const bare = computed(() => "bare" in route.query);
 
-onMounted(async () => {
-  if (bare.value) return;
-  await store.init(props.moduleId);
-  // 从单品分析页跳转过来时可能带 query.shop，初始化后应用并清掉 query
-  const shopFromQuery = route.query.shop as string;
-  if (shopFromQuery && shopFromQuery !== store.shop) {
-    store.setShop(shopFromQuery);
-    void router.replace({ query: { ...route.query, shop: undefined } });
+/**
+ * 初始化模块页并交棒路由级遮罩（router.beforeEach 对 module 路由已点亮）。
+ *
+ * @remarks
+ * init 完成 / 失败都必须复位 ui.navigating，否则全屏遮罩永久卡住：
+ * - 正常完成：复位后展示页面自身内容；
+ * - init 失败（如 manifest 拉取失败）：catch 写 store.error 由页面顶部展示，
+ *   finally 仍复位遮罩，页面可重新操作；
+ * - 快速连续切换（module -> module 复用组件、watch 连续触发）：用 token 让
+ *   只有最后一次 init 才复位，旧 init 晚完成不会把新导航刚点亮的遮罩提前熄灭。
+ *
+ * @param {string} id - 模块标识。
+ * @param {string} [shopFromQuery] - 从单品分析页跳回时 URL 上带的店铺名。
+ * @returns {Promise<void>} 复位遮罩后 resolve。
+ * @example
+ * ```ts
+ * void initModule(props.moduleId, route.query.shop as string);
+ * ```
+ */
+async function initModule(id: string, shopFromQuery?: string): Promise<void> {
+  const token = ++initToken;
+  try {
+    await store.init(id);
+    if (shopFromQuery && shopFromQuery !== store.shop) {
+      store.setShop(shopFromQuery);
+      void router.replace({ query: { ...route.query, shop: undefined } });
+    }
+  } catch (e) {
+    store.error = String(e);
+  } finally {
+    if (token === initToken) ui.setNavigating(false);
   }
+}
+/** init 序号：只有最新一次 init 允许复位遮罩（见 initModule 备注） */
+let initToken = 0;
+
+onMounted(() => {
+  if (bare.value) return;
+  void initModule(props.moduleId, route.query.shop as string);
 });
 onUnmounted(() => {
   observer?.disconnect();
@@ -46,7 +78,7 @@ watch(
   () => props.moduleId,
   (id) => {
     if (bare.value) return;
-    void store.init(id);
+    void initModule(id);
   }
 );
 

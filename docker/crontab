@@ -1,3 +1,4 @@
-# 容器内 cron 任务：每日 20:15 刷新数据
+# 容器内 cron 任务：每日 23:15 刷新数据
+# 注意：cron 是独立调度机制，不读 scripts/schedule.config.ps1；改时间时需同步改这里
 # 输出重定向到容器 stdout（/proc/1/fd/1 即 PID1=tini 的 stdout），便于 docker logs 查看
-15 20 * * * cd /app && /usr/local/bin/python scripts/refresh_data.py --no-post >> /proc/1/fd/1 2>&1
+15 23 * * * cd /app && /usr/local/bin/python scripts/refresh_data.py --no-post >> /proc/1/fd/1 2>&1

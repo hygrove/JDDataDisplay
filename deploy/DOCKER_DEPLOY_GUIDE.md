@@ -31,7 +31,7 @@
                         ▼
               容器 jddisplay :8000 (uvicorn)
                 ├─ /api /docs /images /thumbs / SPA   (FastAPI)
-                ├─ cron 每日 20:15 → refresh_data.py   (数据刷新)
+                ├─ cron 每日 23:15 → refresh_data.py   (数据刷新)
                 └─ 挂载卷
                       ├─ /app/ResourceData   (只读，数据源)
                       └─ /app/backend/app/data (可读写，JSON+图片+SQLite)
@@ -48,7 +48,7 @@
 | `Dockerfile` | 多阶段：node 阶段 build 前端 → python 阶段装依赖 + 拷 dist + 跑 uvicorn |
 | `.dockerignore` | 排除 `.venv`、`node_modules`、`ResourceData`、`backend/app/data` 等，减小构建上下文 |
 | `docker/entrypoint.sh` | 容器入口：首次若无数据则跑 `run_batch`，后台起 cron，前台 `exec uvicorn` |
-| `docker/crontab` | 每日 20:15 跑 `refresh_data.py`（输出重定向到容器 stdout） |
+| `docker/crontab` | 每日 23:15 跑 `refresh_data.py`（输出重定向到容器 stdout）；cron 不读 `scripts/schedule.config.ps1`，改时间需同步此处 |
 | `docker-compose.yml` | 编排主应用 + 卷挂载 + 端口映射（127.0.0.1 回环，不暴露公网）+ cpolar sidecar |
 | `.env` | `CPOLAR_TOKEN=…`（被 `.gitignore` 忽略，切勿提交） |
 
@@ -108,8 +108,8 @@ exec uvicorn backend.app.main:app --host 0.0.0.0 --port 8000   # 前台主进程
 
 **docker/crontab**（踩坑修正版，见第 7 节）
 ```
-# Daily 20:15 refresh
-15 20 * * * cd /app && /usr/local/bin/python scripts/refresh_data.py --no-post >> /proc/1/fd/1 2>&1
+# Daily 23:15 refresh (keep in sync with scripts/schedule.config.ps1)
+15 23 * * * cd /app && /usr/local/bin/python scripts/refresh_data.py --no-post >> /proc/1/fd/1 2>&1
 ```
 
 ---
@@ -200,9 +200,9 @@ cat /root/JDDeploy_20261016173056/backend/app/data/status.json          # succes
 
 ## 8. 定时刷新（容器内 cron）
 
-`docker/crontab` 每天 20:15 执行 `scripts/refresh_data.py --no-post`，输出重定向到容器 stdout（`/proc/1/fd/1`，即 tini 的 stdout），`docker compose logs` 可直接看到。验证 cron 已装入：
+`docker/crontab` 每天 23:15 执行 `scripts/refresh_data.py --no-post`，输出重定向到容器 stdout（`/proc/1/fd/1`，即 tini 的 stdout），`docker compose logs` 可直接看到。注意 cron 是独立调度机制，不读 `scripts/schedule.config.ps1`，改时间需同步此处。验证 cron 已装入：
 ```bash
-docker compose exec jddisplay crontab -l    # 应显示 15 20 * * * ... 那一行
+docker compose exec jddisplay crontab -l    # 应显示 15 23 * * * ... 那一行
 ```
 
 ---

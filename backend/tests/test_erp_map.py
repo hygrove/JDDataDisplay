@@ -14,11 +14,13 @@
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # 让本文件在任何工作目录下都能 import 到 backend 里的 jobs 包
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -30,6 +32,22 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from jobs import erp_map  # noqa: E402
+
+# 整站登录门（ADR-0035）绕过：真实 auth.json 配了口令会把 TestClient 请求挡成 401。
+# 把 auth 配置指到**读不出内容的临时目录** ⇒ 登录门视为未配置、请求放行。
+# ⛔ 不读也不改生产 auth.json。
+_LOGIN_BYPASS = mock.patch.dict(
+    os.environ,
+    {"JD_AUTH_CONFIG_FILE": tempfile.gettempdir(), "JD_LOGIN_PASSWORD": ""},
+)
+
+
+def setUpModule() -> None:
+    _LOGIN_BYPASS.start()
+
+
+def tearDownModule() -> None:
+    _LOGIN_BYPASS.stop()
 
 
 def _write_erp_xlsx(path: Path, rows: list[tuple]) -> None:

@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -25,6 +28,22 @@ from fastapi.testclient import TestClient  # noqa: E402
 from backend.app.main import app  # noqa: E402
 
 _CLIENT = TestClient(app)
+
+# 整站登录门（ADR-0035）绕过：真实 auth.json 配了口令会把 TestClient 请求挡成
+# 401。把 auth 配置指到**读不出内容的临时目录** ⇒ 登录门视为未配置。
+# ⛔ 不读也不改生产 auth.json。
+_LOGIN_BYPASS = mock.patch.dict(
+    os.environ,
+    {"JD_AUTH_CONFIG_FILE": tempfile.gettempdir(), "JD_LOGIN_PASSWORD": ""},
+)
+
+
+def setUpModule() -> None:
+    _LOGIN_BYPASS.start()
+
+
+def tearDownModule() -> None:
+    _LOGIN_BYPASS.stop()
 
 # 一份覆盖主要结构的样例报告（标题/段落/加粗/有序无序列表/表格/引用/条形图）
 SAMPLE_MD = """# 周销售分析

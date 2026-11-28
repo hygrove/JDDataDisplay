@@ -8,6 +8,7 @@ import { useUiStore } from "./stores/ui";
 import { fetchManifest } from "./api";
 import SettingsControl from "./components/SettingsControl.vue";
 import ChatPanel from "./components/chat/ChatPanel.vue";
+import NavIcon from "./components/NavIcon.vue";
 
 const store = useModuleStore();
 const ui = useUiStore();
@@ -97,6 +98,26 @@ function onShopClick(shop: string) {
     store.setShop(shop);
   }
 }
+
+/**
+ * 业务模块 -> 导航图标名。
+ *
+ * @remarks
+ * 图标名与 NavIcon.vue 的 ICONS 字典 key 对应；未登记的 module_id
+ * 回落到 "grid"（网格），保证以后新增模块不会出现空图标位。
+ *
+ * @param {string} moduleId - 模块标识（manifest 里的 module_id）。
+ * @returns {string} NavIcon 可识别的图标名。
+ * @example
+ * ```ts
+ * iconForModule("pop_spu_detail"); // "tag"
+ * iconForModule("新模块");           // "grid"
+ * ```
+ */
+function iconForModule(moduleId: string): string {
+  const ICON_BY_MODULE: Record<string, string> = { pop_spu_detail: "tag" };
+  return ICON_BY_MODULE[moduleId] ?? "grid";
+}
 </script>
 
 <template>
@@ -104,6 +125,10 @@ function onShopClick(shop: string) {
        「月/日/年」等文案）。组件是全局注册的，但 locale 必须由
        ElConfigProvider 提供——不包这一层，EP 组件会显示英文。 -->
   <el-config-provider :locale="zhCn">
+  <!-- 登录页全屏（方案 A）：登录路由不套 .layout，侧栏 / 设置入口 / AI 悬浮助手
+       全部不渲染，避免未登录时还能看到左侧导航（「全新页」而非共用页）。 -->
+  <router-view v-if="route.name === 'login'" />
+  <template v-else>
   <div class="layout" data-testid="app-shell">
     <aside class="sider" data-testid="app-sider">
       <div class="logo">
@@ -112,18 +137,25 @@ function onShopClick(shop: string) {
       </div>
 
       <div class="nav-section">
-        <div class="nav-title">库存</div>
+        <div class="nav-title">
+          <span class="nav-title-ico nav-title-ico--blue"><NavIcon name="box" :size="12" /></span>
+          <span>库存</span>
+        </div>
         <router-link
           class="nav-item"
           :class="{ active: route.path === '/inventory' }"
           to="/inventory"
         >
-          库存管理
+          <span class="nav-item-ico"><NavIcon name="box" /></span>
+          <span class="nav-item-label">库存管理</span>
         </router-link>
       </div>
 
       <div class="nav-section" data-testid="app-nav-modules">
-        <div class="nav-title">业务模块</div>
+        <div class="nav-title">
+          <span class="nav-title-ico nav-title-ico--red"><NavIcon name="grid" :size="12" /></span>
+          <span>业务模块</span>
+        </div>
         <router-link
           v-for="m in store.manifest?.modules ?? []"
           :key="m.module_id"
@@ -131,7 +163,8 @@ function onShopClick(shop: string) {
           :class="{ active: route.params.moduleId === m.module_id }"
           :to="`/module/${m.module_id}`"
         >
-          {{ m.title }}
+          <span class="nav-item-ico"><NavIcon :name="iconForModule(m.module_id)" /></span>
+          <span class="nav-item-label">{{ m.title }}</span>
         </router-link>
         <!-- 店铺运营数据：独立路由，不进 manifest v-for。
              ⛔ 不能放到下面的「店铺」分组：那一组带 v-if="route.params.moduleId"，
@@ -142,7 +175,8 @@ function onShopClick(shop: string) {
           to="/ops-daily"
           data-testid="app-nav-ops-daily"
         >
-          店铺运营数据
+          <span class="nav-item-ico"><NavIcon name="bar-chart" /></span>
+          <span class="nav-item-label">店铺运营数据</span>
         </router-link>
         <!-- 刷单数据：与「店铺运营数据」同样三重隔离（不进 manifest、不落
              /module/:moduleId），所以也必须放在本节而不是「店铺」分组。 -->
@@ -152,18 +186,23 @@ function onShopClick(shop: string) {
           to="/brush-order"
           data-testid="app-nav-brush-order"
         >
-          刷单数据
+          <span class="nav-item-ico"><NavIcon name="file-text" /></span>
+          <span class="nav-item-label">刷单数据</span>
         </router-link>
       </div>
 
       <div v-if="route.params.moduleId" class="nav-section grow" data-testid="app-nav-shops">
-        <div class="nav-title">店铺</div>
+        <div class="nav-title">
+          <span class="nav-title-ico nav-title-ico--amber"><NavIcon name="store" :size="12" /></span>
+          <span>店铺</span>
+        </div>
         <a
           class="nav-item"
           :class="{ active: activeShop === '' }"
           @click="onShopClick('')"
         >
-          全部店铺
+          <span class="nav-item-ico"><NavIcon name="grid" /></span>
+          <span class="nav-item-label">全部店铺</span>
         </a>
         <a
           v-for="s in shops"
@@ -172,7 +211,8 @@ function onShopClick(shop: string) {
           :class="{ active: activeShop === s }"
           @click="onShopClick(s)"
         >
-          {{ s }}
+          <span class="nav-item-ico"><NavIcon name="store" /></span>
+          <span class="nav-item-label">{{ s }}</span>
         </a>
       </div>
 
@@ -191,15 +231,18 @@ function onShopClick(shop: string) {
     </main>
   </div>
 
-  <!-- 路由级加载遮罩：跳转到单品分析页（懒加载大 chunk）时，路由一开始即亮起，
-       覆盖 chunk 下载+解析的等待；组件挂载后由 SpuAnalysisView 复位（交棒页面自身遮罩）。 -->
+  <!-- AI 对话悬浮面板（全局组件，右上角气泡入口；与路由无关，任何页面可用） -->
+  <ChatPanel />
+  </template>
+
+  <!-- 路由级加载遮罩：跳转到懒加载页面（单品分析/库存/运营/刷单等）时路由一开始即亮起，
+       覆盖 chunk 下载+解析的等待；组件挂载后由目标视图复位（交棒页面自身遮罩）。
+       ⚠️ 刻意放在 v-else 之外：登录成功跳库存页时 route 尚未切到 inventory，
+       若收进 v-else，这段遮罩在登录跳转期间就永远亮不起来。 -->
   <div v-if="ui.navigating" class="nav-loading" data-testid="app-loading-overlay">
     <div class="nl-spinner"></div>
     <div class="nl-text">{{ ui.loadingText }}</div>
   </div>
-
-  <!-- AI 对话悬浮面板（全局组件，右上角气泡入口；与路由无关，任何页面可用） -->
-  <ChatPanel />
   </el-config-provider>
 </template>
 
@@ -288,28 +331,98 @@ function onShopClick(shop: string) {
   overflow: auto;
 }
 .nav-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: calc(12px * var(--font-scale));
   color: var(--color-text-5);
   padding: 0 10px 8px;
 }
+/* 分组标题前的语义色图标芯片（20px）：蓝=库存、红=业务、琥珀=店铺。
+   底色与文字色成对取自现有令牌（shop-self / brand / shop-pop），
+   不新增全局色，避免动 style.css 的令牌层和 verify:tokens 闸门。 */
+.nav-title-ico {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.nav-title-ico--blue {
+  background: var(--color-shop-self-bg);
+  color: var(--color-shop-self-fg);
+}
+.nav-title-ico--red {
+  background: var(--color-brand-tint);
+  color: var(--color-brand);
+}
+.nav-title-ico--amber {
+  background: var(--color-shop-pop-bg);
+  color: var(--color-shop-pop-fg);
+}
 .nav-item {
-  display: block;
-  padding: 9px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
   border-radius: var(--radius-md);
   font-size: calc(14px * var(--font-scale));
   color: var(--color-text-2);
   text-decoration: none;
   cursor: pointer;
   margin-bottom: 2px;
+  /* 侧栏 216px 是死宽度：字号放大（--font-scale>1）时文字不许换行，
+     否则导航会自己长高、把底部设置按钮挤出去。 */
+  white-space: nowrap;
+  overflow: hidden;
+}
+/* 菜单项前的图标芯片（26px）：默认中性灰底，激活时红底白图标。 */
+.nav-item-ico {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-surface-2);
+  color: var(--color-text-4);
+}
+/* 文字标签：占满剩余宽度，过长截断（overflow 已在 .nav-item 上声明）。 */
+.nav-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .nav-item:hover {
   background: var(--color-surface-2);
+}
+/* 悬停时图标芯片提亮成白，避免与行 hover 底色（surface-2）糊成一团。 */
+.nav-item:hover .nav-item-ico {
+  background: var(--color-surface);
 }
 .nav-item.active {
   background: var(--color-brand-tint);
   color: var(--color-brand);
   font-weight: 600;
-  box-shadow: inset 3px 0 0 var(--color-brand);
+}
+.nav-item.active .nav-item-ico {
+  background: var(--color-brand);
+  color: #fff;
+}
+/* 激活项行尾的红色状态点（4px）：::after 作为最后一个 flex 项，
+   margin-left:auto 顶到行尾，与左侧图标芯片形成「起止」呼应。 */
+.nav-item.active::after {
+  content: "";
+  width: 4px;
+  height: 4px;
+  flex: none;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--color-brand);
 }
 /* 设置入口容器：贴侧栏底部（logo 行内放不下，见 .sider-actions 注释） */
 .sider-actions {

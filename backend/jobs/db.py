@@ -32,6 +32,11 @@ from .inventory_metrics import (
     city_slow_schema_sql,
     schema_sql,
 )
+from .pop_inventory_metrics import (
+    pop_alert_threshold_schema_sql,
+    pop_alert_threshold_seed_sql,
+)
+from .pop_inventory_metrics import schema_sql as pop_schema_sql
 from .sources.base import LONG_COLUMNS
 
 # DB_PATH：数据库文件位置；DATA_DIR 已被 .gitignore 忽略，所以 .db 不会进仓库
@@ -131,6 +136,26 @@ def ensure_inventory_schema() -> None:
         conn.executescript(city_slow_schema_sql())
         conn.executescript(alert_threshold_schema_sql())
         conn.execute(alert_threshold_seed_sql())
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def ensure_pop_inventory_schema() -> None:
+    """幂等建表：创建 inv_pop_inventory + inv_pop_processed_file（POP 店铺库存）
+    与 alert_thresholds_pop（城市级预警阈值，7 城 seed 默认 10）。
+
+    与自营 inventory_daily 分开：POP 是窄表（15 列）+ 7 城，主键
+    (date, shop_code, warehouse_code, sku)，见 ADR-0030。
+
+    Side Effects:
+        在 DB_PATH 创建 POP 库存表（若已存在则什么都不做）。
+    """
+    conn = get_conn()
+    try:
+        conn.executescript(pop_schema_sql())
+        conn.executescript(pop_alert_threshold_schema_sql())
+        conn.execute(pop_alert_threshold_seed_sql())
         conn.commit()
     finally:
         conn.close()

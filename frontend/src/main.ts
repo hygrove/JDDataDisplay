@@ -9,6 +9,7 @@ import { createPinia } from "pinia";
 import App from "./App.vue";
 import { router } from "./router";
 import { readStoredScale } from "./stores/uiPrefs";
+import { fetchAuthStatus, installSessionFetch } from "./auth";
 import "./style.css";
 // Element Plus：按需引入，只注册 components/ui/ 收敛层实际用到的组件。
 // 为什么按需而非全量：全量注册会把整个 EP 打进产物，而本项目只用到
@@ -42,18 +43,17 @@ import "element-plus/es/components/tag/style/css";
 // 避免先按标准档（--font-scale:1）出字、挂载后再跳档导致的闪烁。
 document.documentElement.style.setProperty("--font-scale", String(readStoredScale()));
 
-/**
- * 创建并挂载整个应用。
- *
- * @returns {void} 无返回值，副作用是把应用挂在 DOM 的 #app 节点上。
- * @throws {Error} 当 #app 挂载点不存在时，Vue 会在内部告警并抛出挂载失败错误。
- * @example
- * // 由 index.html 引入本模块后自动执行，无需手动调用：
- * // <script type="module" src="/src/main.ts"></script>
- */
-createApp(App)
-  .use(createPinia())
-  .use(router)
+// 整站登录门装配：
+// 1. 先装 fetch 包装（所有 /api/* 自动带会话令牌，401 自动跳登录）；
+// 2. 异步查一次 /auth/status，设置门控标志供路由守卫同步读取；
+// 3. 再挂载应用。⚠️ 必须先查 status 再挂载，否则首屏导航会在门控标志就绪前放行，
+//    用户会看到一闪而过的受保护页面（守卫读到的还是默认 false）。
+installSessionFetch();
+
+void fetchAuthStatus().finally(() => {
+  createApp(App)
+    .use(createPinia())
+    .use(router)
   // Element Plus 全局注册：与 components/ui/ 的语义包装一一对应。
   // 漏注册的后果不是构建报错，而是运行时渲染成未知元素（AppNumberInput
   // 曾因漏注册 ElInputNumber 而静默失效）；verify:ep 现在会把这条断言化。
@@ -67,5 +67,6 @@ createApp(App)
   .component("ElOption", ElOption)
   .component("ElOptionGroup", ElOptionGroup)
   .component("ElSelect", ElSelect)
-  .component("ElTag", ElTag)
-  .mount("#app");
+    .component("ElTag", ElTag)
+    .mount("#app");
+});

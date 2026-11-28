@@ -12,10 +12,13 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -29,6 +32,24 @@ from backend.app.main import app  # noqa: E402
 
 _CLIENT = TestClient(app)
 
+# 整站登录门（ADR-0035）：本套件只验证只读查询工具，口令配置指向一个必然
+# 读不出内容的路径（临时目录），让 TestClient 免登录。⛔ 不读也不改生产 auth.json。
+_ENV_PATCH = mock.patch.dict(
+    os.environ,
+    {
+        "JD_AUTH_CONFIG_FILE": tempfile.gettempdir(),
+        "JD_LOGIN_PASSWORD": "",
+    },
+)
+
+
+def setUpModule() -> None:  # noqa: N802 —— unittest 约定名
+    _ENV_PATCH.start()
+
+
+def tearDownModule() -> None:  # noqa: N802
+    _ENV_PATCH.stop()
+
 
 def _pop_ready() -> bool:
     """POP 库是否有数据（manifest 200 = 有；404 = 空库）。"""
@@ -39,6 +60,23 @@ def _inv_ready() -> bool:
     """库存库是否有数据（meta 的 shops 非空 = 有）。"""
     try:
         return bool(_CLIENT.get("/api/inventory/meta").json().get("shops"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ops_ready() -> bool:
+    """运营库是否有数据（meta 200 + data_from 非空 = 有）。"""
+    try:
+        resp = _CLIENT.get("/api/ops-daily/meta")
+        return resp.status_code == 200 and bool(resp.json().get("data_from"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _brush_ready() -> bool:
+    """刷单库是否有数据（meta.total_rows > 0 = 有）。"""
+    try:
+        return bool(_CLIENT.get("/api/brush-order/meta").json().get("total_rows"))
     except Exception:  # noqa: BLE001
         return False
 
@@ -67,7 +105,14 @@ class TestExecuteToolBasics(unittest.TestCase):
         """schema 声明的工具名与分发表一一对应（漂移 = 模型调到不存在的工具）。"""
         schema_names = {t["function"]["name"] for t in ct.TOOLS_SCHEMA}
         self.assertEqual(schema_names, set(ct._HANDLERS))
-        self.assertEqual(len(schema_names), 7)
+        # 14 = POP 销售 3 + 自营库存 4 + 运营 2 + 刷单 2 + POP 库存 3
+        self.assertEqual(len(schema_names), 14)
+        for name in (
+            "ops_daily_summary", "ops_daily_rows",
+            "brush_order_summary", "brush_order_rows",
+            "pop_inventory_summary", "pop_inventory_rows", "pop_inventory_alerts",
+        ):
+            self.assertIn(name, schema_names)
 
     def test_round_floats_stable(self):
         self.assertEqual(ct._round_floats({"a": 1.23456, "b": [2.0, "x", None, True]}),
@@ -233,6 +278,195 @@ class TestSameSource(unittest.TestCase):
         self.assertNotIn("daily", result)
 
 
+class TestOpsDailyTools(unittest.TestCase):
+    """运营工具：与 /api/ops-daily/* 同源（需要真实 DB，空库 skip）。"""
+
+    def _meta(self) -> dict:
+        resp = _CLIENT.get("/api/ops-daily/meta")
+        if resp.status_code != 200 or not resp.json().get("data_from"):
+            self.skipTest("运营库为空，跳过同源断言")
+        return resp.json()
+
+    @staticmethod
+    def _latest_month_range(meta: dict) -> tuple[str, str]:
+        end = meta["data_through"]
+        return f"{end[:7]}-01", end
+
+    def test_summary_matches_endpoint(self):
+        meta = self._meta()
+        start, end = self._latest_month_range(meta)
+        tool = ct.execute_tool("ops_daily_summary", {"start": start, "end": end})
+        if "error" in tool:
+            self.skipTest(f"工具返回 error：{tool['error']}")
+        resp = _CLIENT.get(
+            "/api/ops-daily/data",
+            params={"from": start, "to": end, "page": 1, "page_size": 1},
+        ).json()
+        self.assertEqual(tool["total_rows"], resp["total"])
+        self.assertEqual(tool["day_count"], resp["day_count"])
+        for key, value in resp["summary"].items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                self.assertAlmostEqual(
+                    tool["summary"][key], value, delta=0.01, msg=f"指标 {key} 与端点不一致"
+                )
+
+    def test_ranking_matches_per_shop_endpoint(self):
+        meta = self._meta()
+        start, end = self._latest_month_range(meta)
+        tool = ct.execute_tool(
+            "ops_daily_summary",
+            {"start": start, "end": end, "top_metric": "sales_amount"},
+        )
+        rows = tool["ranking"]["rows"]
+        self.assertTrue(rows)
+        values = [r["value"] for r in rows if r["value"] is not None]
+        self.assertEqual(values, sorted(values, reverse=True), "排名未按指标倒序")
+        top = rows[0]
+        resp = _CLIENT.get(
+            "/api/ops-daily/data",
+            params={
+                "from": start,
+                "to": end,
+                "shop": top["shop"],
+                "page": 1,
+                "page_size": 1,
+            },
+        ).json()
+        self.assertAlmostEqual(top["value"], resp["summary"]["sales_amount"], delta=0.01)
+
+    def test_rows_matches_endpoint_and_respects_page_size(self):
+        """明细分页必须与端点逐行同源，且 page_size 真的生效。
+
+        回归：直接调用端点函数时 ``all_rows`` 的 FastAPI Query 默认值是对象
+        （真值），漏传会走全量导出分支、静默忽略 page_size。
+        """
+        meta = self._meta()
+        start, end = self._latest_month_range(meta)
+        tool = ct.execute_tool(
+            "ops_daily_rows", {"start": start, "end": end, "page": 1, "page_size": 2}
+        )
+        self.assertEqual(tool["page_size"], 2)
+        self.assertLessEqual(len(tool["rows"]), 2)
+        resp = _CLIENT.get(
+            "/api/ops-daily/data",
+            params={"from": start, "to": end, "page": 1, "page_size": 2},
+        ).json()
+        self.assertEqual(tool["total"], resp["total"])
+        self.assertEqual(
+            [(r["date"], r["shop"]) for r in tool["rows"]],
+            [(r["date"], r["shop"]) for r in resp["rows"]],
+        )
+        if resp["rows"]:
+            for key, value in resp["rows"][0]["values"].items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    self.assertAlmostEqual(
+                        tool["rows"][0]["values"][key], value, delta=0.01
+                    )
+
+
+class TestBrushOrderTools(unittest.TestCase):
+    """刷单工具：与 /api/brush-order/* 同源（需要真实 DB，空库 skip）。"""
+
+    def _meta(self) -> dict:
+        resp = _CLIENT.get("/api/brush-order/meta")
+        if resp.status_code != 200 or not resp.json().get("total_rows"):
+            self.skipTest("刷单库为空，跳过同源断言")
+        return resp.json()
+
+    def test_summary_matches_endpoint(self):
+        meta = self._meta()
+        tool = ct.execute_tool("brush_order_summary", {})
+        if "error" in tool:
+            self.skipTest(f"工具返回 error：{tool['error']}")
+        self.assertEqual(tool["queried_range"], [meta["date_from"], meta["data_through"]])
+        resp = _CLIENT.get(
+            "/api/brush-order/data",
+            params={"start": meta["date_from"], "end": meta["data_through"]},
+        ).json()
+        self.assertEqual(tool["total_rows"], resp["total_rows"])
+        for key, value in resp["kpi"].items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                self.assertAlmostEqual(tool["kpi"][key], value, delta=0.01)
+        shops = _CLIENT.get(
+            "/api/brush-order/shops",
+            params={"start": meta["date_from"], "end": meta["data_through"]},
+        ).json()
+        self.assertEqual([s["shop"] for s in tool["by_shop"]], [s["shop"] for s in shops])
+
+    def test_rows_matches_endpoint(self):
+        self._meta()
+        tool = ct.execute_tool("brush_order_rows", {"page_size": 20})
+        if "error" in tool:
+            self.skipTest(f"工具返回 error：{tool['error']}")
+        resp = _CLIENT.get("/api/brush-order/data", params={"page_size": 20}).json()
+        self.assertEqual(tool["page"], resp["page"])
+        self.assertEqual(tool["page_size"], resp["page_size"])
+        self.assertEqual(tool["page_start_index"], resp["page_start_index"])
+        self.assertEqual(tool["total_rows"], resp["total_rows"])
+        self.assertEqual(tool["total_pages"], resp["total_pages"])
+        self.assertEqual(
+            [g["key"] for g in tool["groups"]], [g["key"] for g in resp["groups"]]
+        )
+        if resp["groups"]:
+            self.assertEqual(
+                [r["order_no"] for r in tool["groups"][0]["rows"]],
+                [r["order_no"] for r in resp["groups"][0]["rows"]],
+            )
+
+
+class TestPopInventoryTools(unittest.TestCase):
+    """POP 库存工具：与 /api/inventory-pop/* 同源（空库时为零值口径）。"""
+
+    def _meta(self) -> dict:
+        resp = _CLIENT.get("/api/inventory-pop/meta")
+        if resp.status_code != 200:
+            self.skipTest("POP 库存端点不可用，跳过同源断言")
+        return resp.json()
+
+    def test_summary_matches_endpoint(self):
+        self._meta()
+        tool = ct.execute_tool("pop_inventory_summary", {})
+        resp = _CLIENT.get("/api/inventory-pop/summary").json()
+        for key, value in resp.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                self.assertAlmostEqual(tool[key], value, delta=0.01, msg=f"{key} 不一致")
+        thresholds = _CLIENT.get("/api/inventory-pop/alerts/summary").json()
+        self.assertEqual(
+            tool["thresholds"],
+            {c["city"]: c["threshold"] for c in thresholds["cities"]},
+        )
+
+    def test_rows_match_endpoint(self):
+        self._meta()
+        tool = ct.execute_tool("pop_inventory_rows", {"page_size": 5})
+        resp = _CLIENT.get(
+            "/api/inventory-pop/rows", params={"page_size": 5}
+        ).json()
+        self.assertEqual(tool["total"], resp["total"])
+        self.assertEqual(tool["data_through"], resp["data_through"])
+        self.assertEqual([r["sku"] for r in tool["rows"]], [r["sku"] for r in resp["rows"]])
+        if resp["rows"]:
+            self.assertEqual(len(tool["rows"][0]["cities"]), 7)
+            self.assertAlmostEqual(
+                tool["rows"][0]["total_stock"], resp["rows"][0]["total_stock"], delta=0.01
+            )
+
+    def test_alerts_match_matrix_and_thresholds(self):
+        self._meta()
+        tool = ct.execute_tool("pop_inventory_alerts", {})
+        matrix = _CLIENT.get("/api/inventory-pop/matrix").json()
+        thresholds = _CLIENT.get("/api/inventory-pop/alerts/summary").json()
+        self.assertEqual(tool["sku_total"], matrix["total"])
+        self.assertEqual(
+            [c["city"] for c in tool["cities"]],
+            [c["city"] for c in thresholds["cities"]],
+        )
+        for city in tool["cities"]:
+            self.assertLessEqual(
+                city["out_of_stock"] + city["below_threshold"], city["sku_count"]
+            )
+
+
 class TestOverviewAndPrompt(unittest.TestCase):
     """动态数据概览与系统提示词组装。"""
 
@@ -243,6 +477,7 @@ class TestOverviewAndPrompt(unittest.TestCase):
         # 有库时含店铺/模块信息；空库时含"尚未摄入"——两种都是合法输出
         self.assertTrue(
             ("尚未摄入" in text) or ("POP" in text) or ("库存" in text)
+            or ("运营" in text) or ("刷单" in text)
         )
 
     def test_system_prompt_contains_boundary_and_overview(self):
@@ -263,12 +498,21 @@ class TestOverviewAndPrompt(unittest.TestCase):
         self.assertIn("时间锚点", prompt)
         # 铁律：回答开头注明实际统计区间
         self.assertIn("统计区间", prompt)
+        # 新数据集进入提示词：工具名与概念必须可被模型看到
+        self.assertIn("店铺运营", prompt)
+        self.assertIn("brush_order_summary", prompt)
+        self.assertIn("pop_inventory_summary", prompt)
         if _pop_ready():
             # 数据截止日取自独立真相来源：全部模块 date_range 末日的最大值
             # （与 get_pop_data_end 的口径一致，多模块区间不齐时不误判）
             mods = _CLIENT.get("/api/manifest").json()["modules"]
             ends = [m["date_range"][-1] for m in mods if m.get("date_range")]
             self.assertIn(max(ends), prompt)
+        if _ops_ready():
+            ops_end = _CLIENT.get("/api/ops-daily/meta").json()["data_through"]
+            self.assertIn(ops_end, prompt)
+            # 指标字典随概览注入，模型不必先花一轮问字典
+            self.assertIn("sales_amount=销售额", prompt)
 
 
 class TestUpstreamMessageCap(unittest.TestCase):

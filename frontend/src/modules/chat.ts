@@ -55,6 +55,50 @@ const TITLE_MAX = 20;
 export const STOPPED_MARKER = "（已停止）";
 
 /**
+ * 工具名 → 中文标签（查数状态行与溯源共用的展示层映射）。
+ *
+ * @remarks
+ * 事实来源是后端 ``chat_tools._HANDLERS``；这里只做展示翻译，**不参与路由**
+ * ——未知工具名原样显示（新工具上线而前端未同步时，宁可露出英文名也不空白）。
+ */
+export const TOOL_LABELS: Record<string, string> = {
+  // POP 销售（单品明细 / 汇总）
+  pop_module_summary: "POP 销售汇总",
+  pop_rows: "POP 单品明细",
+  pop_spu_analysis: "SPU 深度分析",
+  // 自营库存
+  inventory_summary: "自营库存汇总",
+  inventory_rows: "自营库存明细",
+  inventory_restock: "自营补货建议",
+  inventory_alerts: "自营库存告急",
+  // 店铺运营（ops-daily）
+  ops_daily_summary: "店铺运营汇总",
+  ops_daily_rows: "店铺运营明细",
+  // 刷单
+  brush_order_summary: "刷单汇总",
+  brush_order_rows: "刷单台账",
+  // POP 库存（7 城快照）
+  pop_inventory_summary: "POP 库存汇总",
+  pop_inventory_rows: "POP 库存明细",
+  pop_inventory_alerts: "POP 库存告急",
+};
+
+/**
+ * 把工具名转成面向用户的中文标签。
+ *
+ * @param {string} name 后端 tool_call 帧里的工具名。
+ * @returns {string} 中文标签；未映射的工具名原样返回。
+ * @example
+ * ```ts
+ * toolLabel("ops_daily_summary"); // "店铺运营汇总"
+ * toolLabel("future_tool");       // "future_tool"
+ * ```
+ */
+export function toolLabel(name: string): string {
+  return TOOL_LABELS[name] ?? name;
+}
+
+/**
  * 生成「点停止后保留的半截回答」的存储内容。
  *
  * @remarks

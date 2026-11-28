@@ -23,6 +23,7 @@ import {
   newConversation,
   normalizeModel,
   stoppedContent,
+  toolLabel,
   MODEL_PREF_KEY,
   type ChatHistory,
   type StoredMessage,
@@ -311,7 +312,7 @@ async function send(): Promise<void> {
   try {
     await streamChat({ messages: context, model: model.value }, {
       onToolCall: (name) => {
-        toolStatus.value = name;
+        toolStatus.value = toolLabel(name);
         void scrollBottom();
       },
       onDelta: (t) => {
@@ -588,7 +589,7 @@ async function exportReport(markdown: string, format: "html" | "docx"): Promise<
         <details v-if="b.role === 'assistant' && b.provenance?.length" class="chat-prov" data-testid="chat-provenance">
           <summary>溯源 · {{ b.provenance.length }} 次查询</summary>
           <div v-for="(p, j) in b.provenance" :key="j" class="prov-item">
-            <div class="prov-head">{{ p.tool }}<span v-if="fmtArgs(p.args)" class="prov-args">{{ fmtArgs(p.args) }}</span></div>
+            <div class="prov-head">{{ toolLabel(p.tool) }}<span class="prov-raw">{{ p.tool }}</span><span v-if="fmtArgs(p.args)" class="prov-args">{{ fmtArgs(p.args) }}</span></div>
             <pre class="prov-preview">{{ p.result_preview }}</pre>
           </div>
         </details>
@@ -1102,6 +1103,14 @@ async function exportReport(markdown: string, format: "html" | "docx"): Promise<
 }
 .prov-args {
   font-weight: 400;
+  color: var(--color-text-5);
+  margin-left: 6px;
+}
+/* 原始工具名：中文标签旁的等宽小字（排查/校验用，不抢视觉） */
+.prov-raw {
+  font-weight: 400;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: calc(10px * var(--font-scale));
   color: var(--color-text-5);
   margin-left: 6px;
 }

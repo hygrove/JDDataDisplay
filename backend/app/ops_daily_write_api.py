@@ -26,10 +26,11 @@
 ⚠️ 安全边界：服务是单端口 HTTP、无 TLS，密码与令牌在网络上明文传输。
 内网 / 本机可接受，**公网暴露等于无防护**。代码里没有任何默认密码。
 密码来源（优先级从高到低）：环境变量 ``JD_OPS_WRITE_PASSWORD``
-→ 仓库根 ``.env`` 文件（已 gitignore、异地部署需重新设置）→ None。
-三者都没有时所有写端点返回 503，⛔ 不放行。
-令牌有效期 ``JD_OPS_TOKEN_TTL`` 同样按「环境变量 → .env → 默认」读取，
-默认 18000 秒（5 小时，2026-11-10 用户拍板）；两者都**每次请求现读**，
+→ 仓库根 ``auth.json`` 的 ``write_password`` 键 → None。
+两者都没有时所有写端点返回 503，⛔ 不放行。
+令牌有效期 ``JD_OPS_TOKEN_TTL`` 同样按「环境变量 → auth.json → 默认」读取，
+默认 18000 秒（5 小时，2026-11-10 用户拍板）；口令与 TTL 的读取都**每次请求现读**
+（2026-11-28 起收敛到 ``auth_config``，⛔ 不再解析 .env），
 改配置文件下次请求即生效，⛔ 不在导入期缓存（托盘服务不热重载）。
 """
 from __future__ import annotations
@@ -40,32 +41,22 @@ import hashlib
 import hmac
 import json
 import math
-import os
 import re
 import sqlite3
 import threading
 import time
 from contextlib import closing
-from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from ..jobs import ops_daily
+from ..jobs import auth_config, ops_daily
 
 router = APIRouter(prefix="/api/ops-daily")
 
-_PASSWORD_ENV = "JD_OPS_WRITE_PASSWORD"
-_PASSWORD_FILE_ENV = "JD_OPS_PASSWORD_FILE"  # 可选：覆盖配置文件路径（测试 / 异地自定义）
-_TTL_ENV = "JD_OPS_TOKEN_TTL"
-_DEFAULT_TTL = 18000  # 5 小时：用户要求「验证一次管 5 小时不用重复输」；可用 .env / 环境变量覆盖
-_MIN_TTL = 60
 _TOKEN_HEADER = "X-Ops-Token"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-# 仓库根 .env：已被 .gitignore 忽略，异地 clone 后天然缺失 ⇒ 写功能自动禁用。
-# ⚠️ 绝不能放到 frontend/dist 或任何静态挂载目录下，否则能被 HTTP 直接下载。
-_DEFAULT_PASSWORD_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 # 进程内串行锁：保证「revision 检查 → 业务写 → 日志」不被并发穿插。
 # 跨进程（如与计划任务撞车）挡不住，交给 SQLite 自身写锁，与 ADR-0021 同口径。
@@ -74,81 +65,23 @@ _WRITE_LOCK = threading.Lock()
 
 # ---- 认证 ----
 
-def _password_file() -> Path:
-    """返回本地密码配置文件路径；可用 ``JD_OPS_PASSWORD_FILE`` 覆盖。
-
-    覆盖入口主要为验证脚本服务（把文件指向临时目录，⛔ 不碰仓库根真实 .env），
-    异地部署也能用它把密码放到自己习惯的位置。
-    """
-    override = os.getenv(_PASSWORD_FILE_ENV, "").strip()
-    return Path(override) if override else _DEFAULT_PASSWORD_FILE
-
-
-def _env_file_value(key: str) -> str | None:
-    """从本地 ``.env`` 读指定键；缺失、值为空返回 None。
-
-    极简解析（只认 ``KEY=VALUE``，忽略注释与空行，支持成对单/双引号）：
-    ⛔ 不引入 python-dotenv —— ``requirements.txt`` 是完整 freeze，不随意加依赖；
-    我们只需要两个键，不值得引入一整个库。密码与令牌有效期共用此解析。
-    """
-    try:
-        text = _password_file().read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        name, sep, value = line.partition("=")
-        if not sep or name.strip() != key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        return value.strip() or None
-    return None
-
-
-def _password_from_file() -> str | None:
-    """从本地 ``.env`` 读 ``JD_OPS_WRITE_PASSWORD``；键缺失或空值返回 None。"""
-    return _env_file_value(_PASSWORD_ENV)
-
-
 def _password() -> str | None:
     """读取写操作密码；未配置返回 None。
 
-    优先级：**环境变量 > 本地 ``.env`` 文件 > None（禁用所有写端点）**。
-    环境变量保留给容器 / CI / 临时预览；日常运维与异地部署用本地文件。
-
-    ⚠️ 刻意**每次请求都读**，不在模块导入期缓存：改密码文件后**下次请求即生效**，
-    不需要重启服务（比纯环境变量方案更省心）；改密码会让所有已签发令牌立即失效，
-    因为签名密钥由密码派生。也避免「配置项写死在 sys.modules 里」的鬼打墙。
+    2026-11-28 起收敛到 ``auth_config.write_password()``（环境变量 > auth.json），
+    ⛔ 不再解析 .env。每次请求现读，改 auth.json 后下次请求即生效。
     """
-    value = os.getenv(_PASSWORD_ENV, "").strip()
-    if value:
-        return value
-    return _password_from_file()
+    return auth_config.write_password()
 
 
 def _ttl_seconds() -> int:
     """令牌有效期（秒），**每次签发令牌时**求值；默认 18000 秒 = 5 小时。
 
-    优先级：环境变量 ``JD_OPS_TOKEN_TTL`` → 本地 ``.env`` 同名键 → 默认。
-    与前一条密码规则一致：改 ``.env`` 后**下次签发**即按新值，无需重启服务。
-
-    ⚠️ 不能在导入期写 ``int(os.getenv(...))``：环境变量是非数字时会在
-    import 阶段抛 ValueError，导致**整个 FastAPI 服务起不来**（ai-rules 附录 A
-    在 INVENTORY_KEEP_DAYS 上踩过同一个坑）。非法值直接跳过该来源继续往下找，
-    而不是让整个服务 500。下限 ``_MIN_TTL`` 防止手滑填 0 变成永不过期。
+    2026-11-28 起收敛到 ``auth_config.write_token_ttl_seconds()``（环境变量 >
+    auth.json.write_token_ttl_seconds > 默认）。与前一条口令规则一致：改 auth.json
+    后下次签发即按新值，无需重启。
     """
-    for raw in (os.getenv(_TTL_ENV, "").strip(), _env_file_value(_TTL_ENV) or ""):
-        if not raw:
-            continue
-        try:
-            return max(_MIN_TTL, int(raw))
-        except (TypeError, ValueError):
-            continue
-    return _DEFAULT_TTL
+    return auth_config.write_token_ttl_seconds()
 
 
 def _sign(payload: str) -> str:
@@ -198,7 +131,7 @@ def _require_write(token: str | None) -> None:
     if not _password():
         raise HTTPException(
             status_code=503,
-            detail="服务端未配置写密码（仓库根 .env / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
+            detail="服务端未配置写密码（auth.json 的 write_password / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
         )
     if not _token_valid(token):
         raise HTTPException(
@@ -338,7 +271,7 @@ def authenticate(body: AuthIn) -> AuthOut:
     if not configured:
         raise HTTPException(
             status_code=503,
-            detail="服务端未配置写密码（仓库根 .env / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
+            detail="服务端未配置写密码（auth.json 的 write_password / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
         )
     # compare_digest 对 str 只支持 ASCII；中文密码必须先编码成 bytes，否则抛 TypeError。
     if not hmac.compare_digest(

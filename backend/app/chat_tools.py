@@ -22,7 +22,10 @@ from fastapi import HTTPException
 
 from ..jobs.inventory_metrics import CITY_CODES
 from . import api as pop_api
+from . import brush_order_api as brush_api
 from . import inventory_api as inv_api
+from . import ops_daily_api as ops_api
+from . import pop_inventory_api as pop_inv_api
 from .api import DayMetric
 
 # ---------------------------------------------------------------------------
@@ -338,6 +341,384 @@ def _tool_inventory_alerts(args: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 店铺运营数据（ops_shop_daily）：区间汇总 / 店铺排名 / 明细分页
+# ---------------------------------------------------------------------------
+
+# 排名行固定携带的核心指标：排名之外，模型常要「为什么它高」的旁证
+# （访客、转化、客单、推广花费、ROI）；其余指标走 summary 全量。
+_OPS_RANK_CORE = (
+    "sales_amount", "visitors", "buyers", "conversion_rate", "avg_price",
+    "promo_cost", "promo_order_amount", "roi",
+)
+# 比率类指标以小数存储（0.075 = 7.5%）：保留 4 位；金额 / 计数保留 2 位。
+# ⛔ 不能统一 2 位：转化率会被抹成 0.07，模型引用时失真。
+_OPS_RATIO_4D = ("conversion_rate", "jd_union_commission_rate")
+
+
+def _round_ops_values(values: dict[str, Any]) -> dict[str, Any]:
+    """运营指标四舍五入：比率 4 位（0.0750），金额 / 计数 2 位。"""
+    return {
+        k: (round(v, 4) if k in _OPS_RATIO_4D else round(v, 2))
+        if isinstance(v, float) else v
+        for k, v in values.items()
+    }
+
+
+def _ops_range(args: dict[str, Any], meta: Any) -> tuple[Optional[str], Optional[str]]:
+    """运营查询区间：缺省 = 库内全区间（含头含尾）。"""
+    return (
+        _opt_str(args.get("start")) or meta.data_from,
+        _opt_str(args.get("end")) or meta.data_through,
+    )
+
+
+def _tool_ops_daily_summary(args: dict[str, Any]) -> dict[str, Any]:
+    """店铺运营区间汇总：KPI + 按指标排序的店铺排名 + 全库月度趋势。
+
+    口径与「运营数据」页同源：汇总 / 排名全部复用 ``ops_daily_api.get_data``，
+    派生指标由服务端按 SUM/SUM 重算（⛔ 工具层不得自行拼比率或求平均）。
+    """
+    meta = ops_api.get_meta()
+    start, end = _ops_range(args, meta)
+    if not start or not end:
+        return {"error": "店铺运营数据尚未导入（ops_shop_daily 为空）"}
+    shop = _opt_str(args.get("shop"))
+    shop_type = _opt_str(args.get("shop_type"))
+    top_metric = _opt_str(args.get("top_metric")) or "sales_amount"
+    valid_keys = {m.metric_key for m in meta.metrics}
+    if top_metric not in valid_keys:
+        return {
+            "error": f"未知指标 key：{top_metric}（可用：{', '.join(sorted(valid_keys))}）"
+        }
+
+    # all_rows 必须显式 False：直接调用端点函数时 FastAPI 的 Query 默认值是
+    # 对象（真值），不传会走「全量导出」分支——返回全部行且忽略 page_size。
+    data = ops_api.get_data(
+        start=start, end=end, shop=shop, shop_type=shop_type, page=1, page_size=1,
+        all_rows=False,
+    )
+    ranking: list[dict[str, Any]] = []
+    # 一店一次汇总：复用端点函数，派生值口径与页面 KPI 完全一致。
+    targets = [shop] if shop else list(meta.shops)
+    for target in targets:
+        sub = data if shop else ops_api.get_data(
+            start=start, end=end, shop=target, shop_type=shop_type, page=1, page_size=1,
+            all_rows=False,
+        )
+        if sub.total <= 0:
+            continue
+        sub_values = _round_ops_values(sub.summary)
+        ranking.append(
+            {
+                "shop": target,
+                "shop_type": meta.shop_type_by_shop.get(target),
+                "value": sub_values.get(top_metric),
+                "day_count": sub.day_count,
+                **{k: sub_values.get(k) for k in _OPS_RANK_CORE},
+            }
+        )
+    ranking.sort(key=lambda r: (r["value"] is None, -(r["value"] or 0.0), r["shop"]))
+
+    monthly = [
+        {
+            "month": p.month,
+            "sales_amount": None if p.sales_amount is None else round(p.sales_amount, 2),
+            "visitors": None if p.visitors is None else round(p.visitors, 2),
+            "by_type": {
+                t: (None if v is None else round(v, 2)) for t, v in p.by_type.items()
+            },
+        }
+        for p in data.monthly
+    ]
+    return {
+        "queried_range": [start, end],
+        "data_available": [meta.data_from, meta.data_through],
+        "filters": {"shop": shop, "shop_type": shop_type},
+        "total_rows": data.total,
+        "day_count": data.day_count,
+        "shop_count": len(ranking),
+        "summary": _round_ops_values(data.summary),
+        "ranking": {"metric": top_metric, "rows": ranking},
+        "monthly": monthly,
+        "notes": (
+            "运营数据是店铺 × 日粒度；summary 是筛选区间整体（派生指标 = SUM/SUM）。"
+            "monthly 是全库历史月度走势（不受 start/end 筛选、仅跟随 shop），看长期趋势用。"
+            "比率以小数返回（0.075 = 7.5%），ROI 为倍数。"
+        ),
+    }
+
+
+def _tool_ops_daily_rows(args: dict[str, Any]) -> dict[str, Any]:
+    """店铺运营明细：按日期区间 / 店铺 / 类型过滤的店铺日粒度行（分页）。"""
+    meta = ops_api.get_meta()
+    start, end = _ops_range(args, meta)
+    if not start or not end:
+        return {"error": "店铺运营数据尚未导入（ops_shop_daily 为空）"}
+    page = _clamp_int(args.get("page"), 1, 1, 1000)
+    page_size = _clamp_int(args.get("page_size"), 10, 1, 20)
+    data = ops_api.get_data(
+        start=start,
+        end=end,
+        shop=_opt_str(args.get("shop")),
+        shop_type=_opt_str(args.get("shop_type")),
+        page=page,
+        page_size=page_size,
+        all_rows=False,
+    )
+    return {
+        "queried_range": [start, end],
+        "data_available": [meta.data_from, meta.data_through],
+        "filters": {
+            "shop": _opt_str(args.get("shop")),
+            "shop_type": _opt_str(args.get("shop_type")),
+        },
+        "total": data.total,
+        "page": data.page,
+        "page_size": data.page_size,
+        "rows": [
+            {
+                "date": r.date,
+                "shop": r.shop,
+                "shop_type": r.shop_type,
+                "values": _round_ops_values(r.values),
+            }
+            for r in data.rows
+        ],
+        "notes": (
+            "单行 = 一天一家店的原始值；区间聚合 / 排名请用 ops_daily_summary，"
+            "⛔ 不要对明细行自行求平均充当区间指标。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 刷单台账（brush_order）：区间 KPI / 店铺排名 / 组明细分页
+# ---------------------------------------------------------------------------
+
+# 与 brush_order_api.PAGE_SIZES 同源的白名单（模型给其它值一律回 20，省 token）
+_BRUSH_PAGE_SIZES = (20, 30, 50)
+
+
+def _brush_range(args: dict[str, Any], meta: Any) -> tuple[Optional[str], Optional[str]]:
+    """刷单查询区间：缺省 = 库内全区间（含头含尾）。"""
+    return (
+        _opt_str(args.get("start")) or meta.date_from,
+        _opt_str(args.get("end")) or meta.data_through,
+    )
+
+
+def _tool_brush_order_summary(args: dict[str, Any]) -> dict[str, Any]:
+    """刷单区间汇总：KPI + 按总金额倒序的店铺排名（口径与刷单页同源）。"""
+    meta = brush_api.get_meta()
+    start, end = _brush_range(args, meta)
+    if not start or not end:
+        return {"error": "刷单数据尚未导入（brush_order 为空）"}
+    shop = _opt_str(args.get("shop"))
+    data = brush_api.get_data(
+        start=start, end=end, shop=shop, group="date", page=1, page_size=20
+    )
+    shops = brush_api.get_shops(start=start, end=end, shop=shop)
+    return {
+        "queried_range": [start, end],
+        "data_available": [meta.date_from, meta.data_through],
+        "filters": {"shop": shop},
+        "kpi": _round_floats(data.kpi.model_dump(mode="json")),
+        "total_rows": data.total_rows,
+        "by_shop": [
+            {
+                "shop": s.shop,
+                "orders": s.orders,
+                "amount": None if s.amount is None else round(s.amount, 2),
+                "commission": None if s.commission is None else round(s.commission, 2),
+                "total": None if s.total is None else round(s.total, 2),
+            }
+            for s in shops
+        ],
+        "notes": (
+            "金额 = 刷单本金，佣金单列，total = 金额 + 佣金；kpi 是筛选区间整体口径，"
+            "by_shop 已按 total 倒序。单笔订单明细用 brush_order_rows。"
+        ),
+    }
+
+
+def _tool_brush_order_rows(args: dict[str, Any]) -> dict[str, Any]:
+    """刷单订单明细：按日期或店铺分组的台账（整组不跨页）。"""
+    meta = brush_api.get_meta()
+    start, end = _brush_range(args, meta)
+    if not start or not end:
+        return {"error": "刷单数据尚未导入（brush_order 为空）"}
+    group = _opt_str(args.get("group")) or "date"
+    if group not in ("date", "shop"):
+        return {"error": "group 只支持 date（按日期）或 shop（按店铺）"}
+    size = _clamp_int(args.get("page_size"), 20, 20, 50)
+    if size not in _BRUSH_PAGE_SIZES:
+        size = 20
+    data = brush_api.get_data(
+        start=start,
+        end=end,
+        shop=_opt_str(args.get("shop")),
+        group=group,
+        page=_clamp_int(args.get("page"), 1, 1, 1000),
+        page_size=size,
+    )
+    return {
+        "queried_range": [start, end],
+        "data_available": [meta.date_from, meta.data_through],
+        "group_by": data.group_by,
+        "kpi": _round_floats(data.kpi.model_dump(mode="json")),
+        "page": data.page,
+        "page_size": data.page_size,
+        "page_start_index": data.page_start_index,
+        "total_rows": data.total_rows,
+        "total_pages": data.total_pages,
+        "groups": [
+            {
+                "key": g.key,
+                "summary": _round_floats(g.summary.model_dump(mode="json")),
+                "rows": [
+                    {
+                        "date": r.date,
+                        "shop": r.shop,
+                        "order_no": r.order_no,
+                        "amount": None if r.amount is None else round(r.amount, 2),
+                        "commission": (
+                            None if r.commission is None else round(r.commission, 2)
+                        ),
+                        **({"manual": True} if r.is_manual else {}),
+                    }
+                    for r in g.rows
+                ],
+            }
+            for g in data.groups
+        ],
+        "notes": (
+            "组永不跨页：每组 summary 是该组全量（不是本页可见部分）；"
+            "page_start_index 从 1 起。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# POP 店铺库存（inv_pop_inventory）：KPI / SKU×7 城明细 / 城市预警统计
+# ---------------------------------------------------------------------------
+
+
+def _pop_thresholds() -> dict[str, float]:
+    """7 城可售预警阈值（城市名 → 阈值）。"""
+    return {c.city: c.threshold for c in pop_inv_api.get_alerts_summary().cities}
+
+
+def _tool_pop_inventory_summary(args: dict[str, Any]) -> dict[str, Any]:
+    """POP 库存最新快照 KPI：总现货 / 预占 / 可售 / 覆盖 + 7 城阈值。"""
+    data = _round_floats(pop_inv_api.get_summary().model_dump(mode="json"))
+    data["thresholds"] = _pop_thresholds()
+    data["note"] = (
+        "POP 库存数据尚未摄入（空库）"
+        if not data.get("data_through")
+        else "available = 现货 - 店铺预占 - 组合装占用；thresholds 为 7 城可售预警线。"
+    )
+    return data
+
+
+def _tool_pop_inventory_rows(args: dict[str, Any]) -> dict[str, Any]:
+    """POP 库存 SKU 明细（以 SKU 为单位，每行携带固定 7 城库存）。"""
+    result = pop_inv_api.get_rows(
+        shop=_opt_str(args.get("shop")),
+        date=_opt_str(args.get("date")),
+        keyword=_opt_str(args.get("keyword")),
+        sort_by=_opt_str(args.get("sort_by")),
+        sort_order=_opt_str(args.get("sort_order")) or "desc",
+        page=_clamp_int(args.get("page"), 1, 1, 1000),
+        page_size=_clamp_int(args.get("page_size"), 10, 1, 50),
+    )
+    return {
+        "data_through": result.data_through,
+        "total": result.total,
+        "page": result.page,
+        "page_size": result.page_size,
+        "rows": [
+            {
+                "sku": r.sku,
+                "product_name": r.product_name,
+                "shop": r.shop,
+                "total_stock": round(r.total_stock, 2),
+                "total_available": round(r.total_available, 2),
+                "cities": [
+                    {
+                        "city": c.city,
+                        "stock": round(c.stock_qty, 2),
+                        "prestore": round(c.shop_prestore, 2),
+                        "combo": round(c.combo_occupy, 2),
+                        "available": round(c.available, 2),
+                    }
+                    for c in r.cities
+                ],
+            }
+            for r in result.rows
+        ],
+        "notes": "每行 = 一个 SKU 在 7 城的库存；无数据的城市补 0 列出。",
+    }
+
+
+def _tool_pop_inventory_alerts(args: dict[str, Any]) -> dict[str, Any]:
+    """POP 库存城市级统计：每城可售合计、断货 SKU 数、低于阈值 SKU 数。
+
+    ⚠️ 判定与页面 `popInventory.ts:popBelowThreshold` 同规则：
+    断货 = 可售 ≤ 0；低于阈值 = 可售 > 0 且 可售 < 该城阈值（阈值 0 = 不检测）。
+    """
+    matrix = pop_inv_api.get_matrix(
+        shop=_opt_str(args.get("shop")), keyword=_opt_str(args.get("keyword"))
+    )
+    alert_cities = pop_inv_api.get_alerts_summary().cities
+    thresholds = {c.city: c.threshold for c in alert_cities}
+    stats: dict[str, dict[str, Any]] = {
+        c.city: {
+            "city": c.city,
+            "threshold": c.threshold,
+            "sku_count": 0,
+            "stock": 0.0,
+            "available": 0.0,
+            "out_of_stock": 0,
+            "below_threshold": 0,
+        }
+        for c in alert_cities
+    }
+    for row in matrix.rows:
+        for cell in row.cities:
+            stat = stats.setdefault(
+                cell.city,
+                {
+                    "city": cell.city,
+                    "threshold": thresholds.get(cell.city),
+                    "sku_count": 0,
+                    "stock": 0.0,
+                    "available": 0.0,
+                    "out_of_stock": 0,
+                    "below_threshold": 0,
+                },
+            )
+            stat["sku_count"] += 1
+            stat["stock"] += cell.stock_qty
+            stat["available"] += cell.available
+            if cell.available <= 0:
+                stat["out_of_stock"] += 1
+            elif stat["threshold"] and cell.available < stat["threshold"]:
+                stat["below_threshold"] += 1
+    for stat in stats.values():
+        stat["stock"] = round(stat["stock"], 2)
+        stat["available"] = round(stat["available"], 2)
+    return {
+        "data_through": matrix.data_through,
+        "sku_total": matrix.total,
+        "cities": list(stats.values()),
+        "notes": (
+            "below_threshold = 可售低于该城阈值（阈值 0 = 不检测）；"
+            "out_of_stock = 可售 ≤ 0。与 POP 库存页矩阵着色规则一致。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 工具 schema（OpenAI function calling 格式，描述即模型的"使用说明书"）
 # ---------------------------------------------------------------------------
 
@@ -508,6 +889,171 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ops_daily_summary",
+            "description": (
+                "店铺运营数据区间汇总：销售额 / 访客 / 成交人数 / 转化率 / 客单价 / 推广花费 / "
+                "退款 / 客诉评分等 24 个指标的整体 KPI，按任意指标排序的店铺排名，以及全库"
+                "月度销售 / 访客趋势。适合回答「本月哪家店销售额最高」「整体转化率多少」"
+                "「自营和 POP 各卖了多少」类问题。日期缺省 = 库内全区间；返回的 "
+                "queried_range 是实际查询区间，回答前必须核对。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "string", "description": f"起始日期，{_DATE_DESC}"},
+                    "end": {"type": "string", "description": f"截止日期，{_DATE_DESC}"},
+                    "shop": {"type": "string", "description": "店铺名精确匹配；缺省=全部店铺"},
+                    "shop_type": {
+                        "type": "string",
+                        "description": "店铺类型（如 self / pop，取值见数据概览）；缺省=全部",
+                    },
+                    "top_metric": {
+                        "type": "string",
+                        "description": (
+                            "店铺排名所用指标 key，默认 sales_amount；"
+                            "可用 key 见系统提示词里的运营指标字典"
+                        ),
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ops_daily_rows",
+            "description": (
+                "店铺运营明细分页：按日期区间 / 店铺 / 店铺类型过滤，返回店铺 × 日粒度的"
+                "24 个指标原始值。适合回答「某店某天卖了多少」「某几天的访客明细」。"
+                "区间聚合 / 排名请用 ops_daily_summary，⛔ 不要对明细行求平均充当区间值。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "string", "description": f"起始日期，{_DATE_DESC}"},
+                    "end": {"type": "string", "description": f"截止日期，{_DATE_DESC}"},
+                    "shop": {"type": "string", "description": "店铺名精确匹配；缺省=全部"},
+                    "shop_type": {"type": "string", "description": "店铺类型；缺省=全部"},
+                    "page": {"type": "integer", "description": "页码，从 1 开始"},
+                    "page_size": {"type": "integer", "description": "每页条数（最大 20）"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "brush_order_summary",
+            "description": (
+                "刷单（补单）台账区间汇总：总金额、总佣金、订单数、覆盖天数、店铺数，"
+                "以及按总金额倒序的店铺排名（金额 / 佣金 / 合计）。适合回答"
+                "「本月刷了多少单」「哪家店刷单金额最高」类问题。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "string", "description": f"起始日期，{_DATE_DESC}"},
+                    "end": {"type": "string", "description": f"截止日期，{_DATE_DESC}"},
+                    "shop": {"type": "string", "description": "店铺名精确匹配；缺省=全部"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "brush_order_rows",
+            "description": (
+                "刷单订单明细分页：按日期或店铺分组的台账（整组不跨页，每组带全量小计）。"
+                "适合回答「某天刷了哪些订单」「某店最近的补单记录」。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "string", "description": f"起始日期，{_DATE_DESC}"},
+                    "end": {"type": "string", "description": f"截止日期，{_DATE_DESC}"},
+                    "shop": {"type": "string", "description": "店铺名精确匹配；缺省=全部"},
+                    "group": {
+                        "type": "string",
+                        "enum": ["date", "shop"],
+                        "description": "分组维度：date 按日期 / shop 按店铺；默认 date",
+                    },
+                    "page": {"type": "integer", "description": "页码，从 1 开始"},
+                    "page_size": {
+                        "type": "integer",
+                        "enum": [20, 30, 50],
+                        "description": "每页行预算（整组不跨页，实际行数可能略少）",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pop_inventory_summary",
+            "description": (
+                "POP 店铺库存最新快照 KPI：总现货、店铺预占、组合装占用、可售合计、SKU 数、"
+                "店铺数、7 城履约覆盖与缺货格数，并附 7 城可售预警阈值。"
+                "适合回答「POP 库存现在还压了多少货」「整体可售多少」。"
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pop_inventory_rows",
+            "description": (
+                "POP 库存 SKU 明细：每个 SKU 一行，携带固定 7 城的现货 / 预占 / 组合装 / 可售。"
+                "可按店铺 / 快照日期 / 关键词过滤，按库存或可售排序。适合回答"
+                "「某 SKU 各城市库存多少」「哪些 SKU 总库存最高」类问题。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "shop": {"type": "string", "description": "店铺名；缺省=全部"},
+                    "date": {"type": "string", "description": f"快照日期，{_DATE_DESC}；缺省=最新"},
+                    "keyword": {"type": "string", "description": "SKU / 商品名称 / 店铺 模糊搜索"},
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["stock", "available"],
+                        "description": "排序字段：stock 总现货 / available 总可售",
+                    },
+                    "sort_order": {"type": "string", "enum": ["asc", "desc"]},
+                    "page": {"type": "integer", "description": "页码，从 1 开始"},
+                    "page_size": {"type": "integer", "description": "每页条数（最大 50）"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pop_inventory_alerts",
+            "description": (
+                "POP 库存 7 城预警统计：每城可售合计、断货 SKU 数、低于阈值 SKU 数"
+                "（判定与页面矩阵着色一致）。适合回答「哪个城市 POP 库存告急」"
+                "「哪些城市可售低于预警线」类问题。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "shop": {"type": "string", "description": "店铺名；缺省=全部"},
+                    "keyword": {"type": "string", "description": "SKU / 商品名称 模糊搜索"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 # 工具名 → 实现的分发表（execute_tool 的唯一事实来源）
@@ -519,6 +1065,13 @@ _HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "inventory_rows": _tool_inventory_rows,
     "inventory_restock": _tool_inventory_restock,
     "inventory_alerts": _tool_inventory_alerts,
+    "ops_daily_summary": _tool_ops_daily_summary,
+    "ops_daily_rows": _tool_ops_daily_rows,
+    "brush_order_summary": _tool_brush_order_summary,
+    "brush_order_rows": _tool_brush_order_rows,
+    "pop_inventory_summary": _tool_pop_inventory_summary,
+    "pop_inventory_rows": _tool_pop_inventory_rows,
+    "pop_inventory_alerts": _tool_pop_inventory_alerts,
 }
 
 _TOOL_NAMES = tuple(_HANDLERS)
@@ -575,9 +1128,87 @@ def build_data_overview() -> str:
         if shops:
             shop_dates = meta.get("shop_dates") or {}
             sd = "、".join(f"{s} 截至 {d}" for s, d in shop_dates.items())
-            lines.append(f"- 库存模块：业务线 {'、'.join(shops)}；每店最新快照：{sd or '未知'}")
+            lines.append(f"- 自营库存模块：业务线 {'、'.join(shops)}；每店最新快照：{sd or '未知'}")
         else:
-            lines.append("- 库存数据尚未摄入（空库）")
+            lines.append("- 自营库存数据尚未摄入（空库）")
     except Exception:  # noqa: BLE001
-        lines.append("- 库存数据尚未摄入（空库）")
+        lines.append("- 自营库存数据尚未摄入（空库）")
+    # 店铺运营：附带 24 项指标字典（key=中文名）——模型据此准确传 top_metric /
+    # 解读 summary 的每个键，省掉一轮「先问字典」的往返。
+    try:
+        meta = ops_api.get_meta()
+        if meta.total_rows:
+            metric_keys = "、".join(f"{m.metric_key}={m.cn_name}" for m in meta.metrics)
+            lines.append(
+                f"- 店铺运营：日期 {meta.data_from} ~ {meta.data_through}；"
+                f"{len(meta.shops)} 家店铺（类型：{'、'.join(meta.shop_types) or '未知'}）；"
+                f"{meta.total_rows} 行店铺日数据"
+            )
+            lines.append(f"- 运营指标字典（key=中文名）：{metric_keys}")
+        else:
+            lines.append("- 店铺运营数据尚未摄入（空库）")
+    except Exception:  # noqa: BLE001
+        lines.append("- 店铺运营数据尚未摄入（空库）")
+    try:
+        bm = brush_api.get_meta()
+        if bm.total_rows:
+            lines.append(
+                f"- 刷单台账：日期 {bm.date_from} ~ {bm.data_through}；"
+                f"店铺 {'、'.join(bm.shops)}；{bm.total_rows} 条订单"
+            )
+        else:
+            lines.append("- 刷单数据尚未摄入（空库）")
+    except Exception:  # noqa: BLE001
+        lines.append("- 刷单数据尚未摄入（空库）")
+    try:
+        ps = pop_inv_api.get_summary()
+        if ps.data_through:
+            lines.append(
+                f"- POP 店铺库存快照：截至 {ps.data_through}；"
+                f"{ps.sku_count} 个 SKU、{ps.shop_count} 家店铺、7 城"
+            )
+        else:
+            lines.append("- POP 店铺库存尚未摄入（空库）")
+    except Exception:  # noqa: BLE001
+        lines.append("- POP 店铺库存尚未摄入（空库）")
     return "\n".join(lines)
+
+
+def build_time_anchors() -> str:
+    """各数据集最新日期（相对时间换算的锚点），逐项容错。
+
+    Returns:
+        str: 形如「POP 销售 2026-11-27；店铺运营 2026-11-27；…」；
+        某个数据集取不到时该项显示「未知」，绝不因单个来源异常影响整句。
+    """
+    def _pop_end() -> Optional[str]:
+        return get_pop_data_end()
+
+    def _ops_end() -> Optional[str]:
+        return ops_api.get_meta().data_through
+
+    def _brush_end() -> Optional[str]:
+        return brush_api.get_meta().data_through
+
+    def _inv_end() -> Optional[str]:
+        shop_dates = inv_api.get_meta().get("shop_dates") or {}
+        return max(shop_dates.values()) if shop_dates else None
+
+    def _pop_inv_end() -> Optional[str]:
+        return pop_inv_api.get_summary().data_through
+
+    labels = (
+        ("POP 销售", _pop_end),
+        ("店铺运营", _ops_end),
+        ("刷单", _brush_end),
+        ("自营库存快照", _inv_end),
+        ("POP 库存快照", _pop_inv_end),
+    )
+    parts: list[str] = []
+    for label, fn in labels:
+        try:
+            end = fn()
+        except Exception:  # noqa: BLE001 —— 单项取不到只显示未知
+            end = None
+        parts.append(f"{label} {end or '未知'}")
+    return "；".join(parts)

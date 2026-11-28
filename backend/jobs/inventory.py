@@ -259,7 +259,12 @@ def ingest_inventory_to_db(root: Path | None = None,
 
     root = root or config.INVENTORY_SOURCE_DIR
     ensure_inventory_schema()
-    files = sorted(p for p in Path(root).glob("*.xlsx") if not p.name.startswith("~$"))
+    # 只认自营表文件名；POP 文件（*POP*.xlsx）由 pop_inventory.py 独立摄入（ADR-0030），
+    # 混在同目录，靠文件名显式互斥，避免 POP 表结构变化后被当自营快照误摄。
+    files = sorted(
+        p for p in Path(root).glob("*.xlsx")
+        if not p.name.startswith("~$") and "自营库存明细" in p.name
+    )
     if only_files is not None:
         files = [p for p in files if p.name in only_files]
     if not files:

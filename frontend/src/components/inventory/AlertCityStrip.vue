@@ -13,11 +13,19 @@
 // - 样式：库存矩阵模式与补货工作台模式**完全一致**（2026-10-24 统一）——
 //   阈值标签 13px、输入框文字 14px、边框 --color-border-3(#cbd5e1) 加深，
 //   两种模式共用同一套规则，无需按模式分支。
-import type { AlertCityStat } from "../../types";
+// - 复用：自营（8 城，蓝色主题）与 POP（7 城，淡绿主题）共用本组件，
+//   主题色全部走品牌令牌（--color-brand-tint / --color-brand），随父级覆盖自动换肤。
+
+/** 预警条一格的最小契约：城市名 + 城市码 + 阈值（自营 / POP 各自的完整类型皆满足）。 */
+interface AlertCityCell {
+  city: string;
+  code: string;
+  threshold: number;
+}
 
 const props = defineProps<{
-  /** 8 城汇总（顺序与 meta.cities 一致） */
-  cities: AlertCityStat[];
+  /** 城市汇总（顺序与 meta.cities 一致） */
+  cities: AlertCityCell[];
   /** 阈值保存中（禁用输入，防重复提交） */
   saving?: boolean;
 }>();
@@ -28,7 +36,7 @@ const emit = defineEmits<{
 }>();
 
 /** 阈值输入 change：合法化后上报父级（父级 PUT 成功后回填新 summary）。 */
-function onThreshold(c: AlertCityStat, e: Event): void {
+function onThreshold(c: AlertCityCell, e: Event): void {
   const raw = Number((e.target as HTMLInputElement).value);
   const v = Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
   // 值没变就不打扰后端
@@ -107,8 +115,9 @@ function onThreshold(c: AlertCityStat, e: Event): void {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  /* 主题蓝渐变：#eff6ff → 白，对应父级覆盖的 --color-brand: #2563eb（库存视图蓝色主题） */
-  background: linear-gradient(180deg, #eff6ff, var(--color-surface) 72%);
+  /* 品牌渐变：--color-brand-tint → 白。自营覆盖为蓝 #eff6ff、POP 覆盖为绿 #eaf7ee，
+     随父级自动换肤，本组件不写死任何色值。 */
+  background: linear-gradient(180deg, var(--color-brand-tint), var(--color-surface) 72%);
   transition: background 0.2s;
 }
 .name {
@@ -154,7 +163,7 @@ function onThreshold(c: AlertCityStat, e: Event): void {
 }
 .th-input:focus {
   border-color: var(--color-brand);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+  box-shadow: 0 0 0 3px var(--color-brand-tint);
 }
 .th-input:disabled {
   opacity: 0.55;

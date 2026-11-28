@@ -1,0 +1,6 @@
+{
+  "login_password": "2026",
+  "write_password": "123",
+  "session_ttl_seconds": 18000,
+  "write_token_ttl_seconds": 18000
+}

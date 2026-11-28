@@ -82,6 +82,22 @@ export interface OpsQuery {
   page_size?: number;
 }
 
+/** `/refresh` 响应（`OpsDailyRefreshResult`）：手动重读月报 + 日报目录后的摘要。 */
+export interface OpsDailyRefreshResult {
+  ok: boolean;
+  reason: string;
+  monthly_files: number;
+  daily_files: number;
+  rows: number;
+  changed: boolean;
+  skipped: number;
+  warnings: Record<string, number>;
+  data_through: string | null;
+  last_ingested_at: string | null;
+  duration_seconds: number;
+  error: string;
+}
+
 /** 缺失占位符：真实 0 显示 0，只有 NULL / 无数据 / 分母为 0 显示它。 */
 export const EMPTY = "--";
 /** 每页行数：DOM 单元格数 ≈ 50 × 24，与数据总量解耦（SPEC §4.1）。 */

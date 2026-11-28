@@ -26,6 +26,7 @@ import type {
   OpsAuthResult,
   OpsDailyData,
   OpsDailyMeta,
+  OpsDailyRefreshResult,
   OpsQuery,
   OpsRevision,
   OpsWritePayload,
@@ -45,6 +46,11 @@ import type {
   ModuleAggregate,
   ModuleSummary,
   PagedRows,
+  PopAlertsSummary,
+  PopInventoryMeta,
+  PopInventoryRefreshResult,
+  PopInventorySummary,
+  PopRowsResponse,
   RestockListResponse,
   RestockParams,
   SpuAnalysis,
@@ -660,6 +666,147 @@ export function fetchRestockList(
   return get<RestockListResponse>(`/inventory/restock?${params.toString()}`);
 }
 
+// ====================== POP 店铺库存模块 ======================
+
+/**
+ * 拉取 POP 库存元信息（固定 7 城 + 店铺/日期列表 + data_through）。
+ *
+ * @returns {Promise<PopInventoryMeta>} 首屏元信息。
+ * @throws {Error} 接口非 2xx（POP 库尚未摄入时可能 500）。
+ * @example
+ * ```ts
+ * const meta = await fetchPopInventoryMeta();
+ * meta.cities; // ["北京", "成都", "绍兴", "沈阳", "武汉", "西安", "肇庆"]
+ * ```
+ */
+export function fetchPopInventoryMeta(): Promise<PopInventoryMeta> {
+  return get<PopInventoryMeta>("/inventory-pop/meta");
+}
+
+/**
+ * 拉取 POP 库存 KPI 聚合（供顶部卡片）。
+ *
+ * @returns {Promise<PopInventorySummary>} KPI 聚合。
+ * @throws {Error} 接口非 2xx。
+ */
+export function fetchPopInventorySummary(): Promise<PopInventorySummary> {
+  return get<PopInventorySummary>("/inventory-pop/summary");
+}
+
+/**
+ * 拉取 POP 覆盖矩阵（SKU × 7 城，缺货补 0；数据量小、一次全量，不分页）。
+ *
+ * @param {string} [shop] - 店铺过滤；留空 = 全部店铺。
+ * @param {string} [keyword] - SKU / 商品名称 / 店铺 模糊搜索。
+ * @returns {Promise<PopRowsResponse>} 全量 SKU 行（固定 7 城）。
+ * @throws {Error} 接口非 2xx。
+ */
+export function fetchPopInventoryMatrix(shop?: string, keyword?: string): Promise<PopRowsResponse> {
+  const params = new URLSearchParams();
+  if (shop) params.set("shop", shop);
+  if (keyword) params.set("keyword", keyword);
+  return get<PopRowsResponse>(`/inventory-pop/matrix?${params.toString()}`);
+}
+
+/**
+ * 拉取 POP SKU 明细（以 SKU 为单位分页；每行携带固定 7 城库存与图片）。
+ *
+ * @param {object} q - 查询参数；shop/keyword/sort_by/sort_order 可选，page/page_size 必填。
+ * @returns {Promise<PopRowsResponse>} 当页 SKU 行。
+ * @throws {Error} 接口非 2xx。
+ */
+export function fetchPopInventoryRows(q: {
+  shop?: string;
+  keyword?: string;
+  sort_by?: "stock" | "available";
+  sort_order?: "asc" | "desc";
+  page: number;
+  page_size: number;
+}): Promise<PopRowsResponse> {
+  const params = new URLSearchParams();
+  if (q.shop) params.set("shop", q.shop);
+  if (q.keyword) params.set("keyword", q.keyword);
+  if (q.sort_by) {
+    params.set("sort_by", q.sort_by);
+    params.set("sort_order", q.sort_order ?? "desc");
+  }
+  params.set("page", String(q.page));
+  params.set("page_size", String(q.page_size));
+  return get<PopRowsResponse>(`/inventory-pop/rows?${params.toString()}`);
+}
+
+/**
+ * 手动刷新 POP 库存（重跑 POP 摄入 + SKU 缩略图；不碰自营、无删除语义）。
+ *
+ * @returns {Promise<PopInventoryRefreshResult>} 刷新结果。
+ * @throws {Error} 接口非 2xx。**503** 表示已有刷新在执行中（重复点击）；
+ *      摄入失败时后端返回 HTTP 200 + `ok:false` + `error`，由调用方判断。
+ */
+export async function postPopInventoryRefresh(): Promise<PopInventoryRefreshResult> {
+  const res = await fetch(`${BASE}/inventory-pop/refresh`, { method: "POST" });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return (await res.json()) as PopInventoryRefreshResult;
+}
+
+/**
+ * 导出 POP 库存为 xlsx（两个 sheet：「按SKU」与「按城市」+ 商品图嵌入）。
+ *
+ * 导出**与页面当前筛选/排序同口径、但不分页**（是当前筛选下的全量 SKU）。
+ * 表格结构与自营库存矩阵导出一致（表头/字段/列序/数据格式同款），见 ADR-0032。
+ *
+ * @param {object} q - 查询参数；shop/keyword/sort_by/sort_order 可选，date 省略=最新快照。
+ * @returns {Promise<Blob>} xlsx 文件 Blob。
+ * @throws {Error} 非 2xx。**404** = 无可导出数据（库内无快照，或当前筛选无匹配）；
+ *      400 = date 格式非法；500 = 服务端生成失败。message 形如
+ *      `404 {"detail":"..."}`，由 `popExportErrorMessage` 反解析成可读文案。
+ * @example
+ * ```ts
+ * const blob = await exportPopInventoryXlsx({ shop: "钻芯旗舰店" });
+ * ```
+ */
+export async function exportPopInventoryXlsx(q: {
+  shop?: string;
+  date?: string;
+  keyword?: string;
+  sort_by?: "stock" | "available";
+  sort_order?: "asc" | "desc";
+}): Promise<Blob> {
+  const params = new URLSearchParams();
+  if (q.shop) params.set("shop", q.shop);
+  if (q.date) params.set("date", q.date);
+  if (q.keyword) params.set("keyword", q.keyword);
+  if (q.sort_by) {
+    params.set("sort_by", q.sort_by);
+    params.set("sort_order", q.sort_order ?? "desc");
+  }
+  const res = await fetch(`${BASE}/inventory-pop/export?${params.toString()}`);
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.blob();
+}
+
+/**
+ * 拉取 POP 7 城阈值汇总（每城阈值；POP 无销速/在途，故无红黄绿计数与补货合计）。
+ *
+ * @returns {Promise<PopAlertsSummary>} 7 城阈值（cities 顺序与 meta.cities 一致）。
+ * @throws {Error} 接口非 2xx。
+ */
+export function fetchPopInventoryAlerts(): Promise<PopAlertsSummary> {
+  return get<PopAlertsSummary>("/inventory-pop/alerts/summary");
+}
+
+/**
+ * 批量保存 POP 城市阈值（UPSERT，持久化到 SQLite；负数按 0 = 不检测）。
+ *
+ * @param {Record<string, number>} thresholds - 城市码 → 阈值，只提交要改的城市即可。
+ * @returns {Promise<{ ok: boolean; thresholds: Record<string, number> }>} 规范化后的全量阈值。
+ * @throws {Error} 接口非 2xx（422 = 未包含任何合法城市码）。
+ */
+export function putPopAlertThresholds(
+  thresholds: Record<string, number>,
+): Promise<{ ok: boolean; thresholds: Record<string, number> }> {
+  return put("/inventory-pop/alerts/thresholds", { thresholds });
+}
+
 // ====================== AI 对话（/api/chat）======================
 
 /** AI 配置视图（后端只回掩码，明文 key 永不出服务端——ADR-0017）。 */
@@ -953,6 +1100,25 @@ export async function exportOpsDailyXlsx(q: {
     rows: Number(res.headers.get("X-Export-Rows") ?? 0),
     columns: Number(res.headers.get("X-Export-Columns") ?? 0),
   };
+}
+
+/**
+ * 手动刷新运营数据（`POST /api/ops-daily/refresh`）。
+ *
+ * @remarks 后端重读月报目录（`ResourceData/店铺日常运营数据/*.json`）与日报目录
+ * （`ResourceData/*-*-*店铺日常运营数据.json`）并幂等导入，**不跑 POP / 库存链路**。
+ * 前端拿到结果后必须重拉 `/meta` 与当前视图数据（数据上界、行数都会变）。
+ * ⚠️ 并发刷新时后端回 503（"正在刷新中"），由调用方按错误提示处理。
+ *
+ * @returns 刷新摘要（ok / reason / changed / data_through 等）。
+ * @example
+ * ```ts
+ * const r = await postOpsDailyRefresh();
+ * if (!r.ok) showError(r.error);
+ * ```
+ */
+export function postOpsDailyRefresh(): Promise<OpsDailyRefreshResult> {
+  return post<OpsDailyRefreshResult>("/ops-daily/refresh", {});
 }
 
 // ============================================================

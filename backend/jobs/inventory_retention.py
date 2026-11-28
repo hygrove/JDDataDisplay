@@ -291,6 +291,9 @@ def probe(root: Path) -> tuple[list[SnapshotFile], list[UnparsedFile]]:
     for p in sorted(Path(root).glob("*.xlsx")):
         if p.name.startswith("~$"):  # Excel 锁文件
             continue
+        if "自营库存明细" not in p.name:
+            # 只认自营表；POP 文件由独立链路处理（ADR-0030），不进淘汰判定也不删
+            continue
         got = _probe_file(p)
         if got is None:
             unparsed.append(UnparsedFile(

@@ -54,23 +54,31 @@ SYSTEM_PROMPT_TEMPLATE = (
     "回答用简体中文，简洁直接，结论先行、数字优先；金额注明单位（元 / 万元）。\n\n"
     "【数据边界（铁律）】\n"
     "1. 只能基于查询工具返回的数据回答；工具没查到的信息就说「查不到」，绝不编造数字。\n"
-    "2. 工具返回的指标已经是正确口径（比率类先求和再相除），不要自己用平均值推算比率。\n"
+    "2. 工具返回的指标已经是正确口径（比率类先求和再相除），不要自己用平均值推算比率。"
+    "比率类指标以小数返回（0.075 = 7.5%），展示时再换算成百分比。\n"
     "3. 数据库里没有的信息（如复购率、用户画像、竞品、利润）直接说明无法提供。\n"
     "4. 工具返回 error 时，如实向用户转述原因（如数据尚未摄入），不要猜。\n"
     "5. 回答开头必须注明所用数据的实际统计区间（如「统计区间：2026-10-01 ~ 2026-10-29」）；"
     "多次查询区间不一致时分别说明，绝不把不同区间的数字混进同一张对比表。\n\n"
     "【时间锚点】\n"
-    "今天是 {today}；POP 销售数据的最新日期是 {data_end}。\n"
-    "「本月 / 上月 / 本周 / 上周 / 最近」等相对时间一律以**数据最新日期**为锚换算成具体"
-    " YYYY-MM-DD 区间（例如数据截至 2026-10-30 时，「本月」= 2026-10-01 ~ 2026-10-30），"
-    "并显式传 start / end 给工具；不要省略日期参数让它默认查全区间。\n\n"
+    "今天是 {today}。各数据集最新日期：{anchors}。\n"
+    "「本月 / 上月 / 本周 / 上周 / 最近」等相对时间一律以**所问数据集的最新日期**为锚"
+    "换算成具体 YYYY-MM-DD 区间（例如运营数据截至 2026-11-27 时，「本月」= "
+    "2026-11-01 ~ 2026-11-27），并显式传 start / end 给工具；不要省略日期参数让它"
+    "默认查全区间。跨数据集对比时先分别确认各自最新日期，区间不一致要分别标注。\n\n"
     "【当前数据概览】\n{overview}\n\n"
     "【工具使用建议】\n"
     "- 销售 / 流量 / 推广 / 退款问题 → pop_module_summary（整体）或 pop_rows（明细排行）\n"
     "- 某个 SPU 的深度表现 → pop_spu_analysis\n"
-    "- 库存总量 / 滞销 → inventory_summary 或 inventory_rows\n"
-    "- 哪些货该补、各城市补多少 → inventory_restock\n"
-    "- 哪个城市库存告急 → inventory_alerts\n"
+    "- 店铺运营（销售额 / 访客 / 转化率 / 客单价 / 推广 / 退款，店铺×日粒度）→ "
+    "ops_daily_summary（区间 KPI + 店铺排名 + 月度趋势）；某店某天的明细 → ops_daily_rows\n"
+    "- 刷单（补单金额 / 佣金 / 单数）→ brush_order_summary（区间 KPI + 店铺排名）；"
+    "具体订单台账 → brush_order_rows\n"
+    "- 自营库存总量 / 滞销 → inventory_summary 或 inventory_rows\n"
+    "- 自营哪些货该补、各城市补多少 → inventory_restock\n"
+    "- 自营哪个城市库存告急 → inventory_alerts\n"
+    "- POP 库存（7 城 SKU 现货 / 可售）→ pop_inventory_summary 或 pop_inventory_rows；"
+    "POP 哪个城市告急 → pop_inventory_alerts\n"
     "多轮工具调用是允许的：先看汇总再下钻明细，直到能回答为止。"
 )
 
@@ -261,6 +269,33 @@ def _upstream_error_message(status_code: int, body: str) -> str:
     return f"{prefix}（{detail}）" if detail else prefix
 
 
+def _http_client(timeout: httpx.Timeout) -> httpx.Client:
+    """构造 DeepSeek 调用客户端；系统代理表损坏时退回直连。
+
+    Background（2026-11-28 本机实测）：Windows 注册表的 NO_PROXY 含 ``[::1]``
+    时，httpx 0.28.1 会把它拼成 ``all://*[::1]`` 再解析代理键，构造 Client 直接
+    抛 ``InvalidURL: Invalid port ':1]'``——请求还没发出，整个聊天 500。这是
+    httpx 的解析盲区，与本项目配置无关；用户机器环境改了注册表就会突然复现。
+
+    先保留 ``trust_env=True``（企业代理 / 镜像环境仍可用），只在构造抛
+    ``InvalidURL`` 时退回 ``trust_env=False`` 直连。需要走代理的部署可用
+    ``DEEPSEEK_BASE_URL`` 指向内网网关绕开。
+
+    Args:
+        timeout: 连接 / 读取超时配置。
+
+    Returns:
+        httpx.Client: 调用方负责关闭（``with``）。
+
+    Note:
+        测试接缝：单测 monkeypatch ``httpx.Client`` 抛错即可覆盖降级分支。
+    """
+    try:
+        return httpx.Client(timeout=timeout)
+    except httpx.InvalidURL:
+        return httpx.Client(timeout=timeout, trust_env=False)
+
+
 def stream_chat_completion(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """调用 DeepSeek chat/completions（SSE 流式），逐个 yield 解析后的载荷。
 
@@ -284,7 +319,7 @@ def stream_chat_completion(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
     # 连接 / 写入保持常规值，避免死连接长期占用。
     timeout = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with _http_client(timeout) as client:
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code != 200:
                     body = resp.read().decode("utf-8", "replace")
@@ -325,9 +360,12 @@ def build_system_prompt() -> str:
         overview = chat_tools.build_data_overview()
     except Exception:  # noqa: BLE001 —— 概览失败不阻塞对话
         overview = "（数据概览暂不可用）"
-    data_end = chat_tools.get_pop_data_end() or "未知（数据尚未摄入）"
+    try:
+        anchors = chat_tools.build_time_anchors()
+    except Exception:  # noqa: BLE001 —— 时间锚点失败不阻塞对话
+        anchors = "未知（数据尚未摄入）"
     return SYSTEM_PROMPT_TEMPLATE.format(
-        overview=overview, today=date.today().isoformat(), data_end=data_end
+        overview=overview, today=date.today().isoformat(), anchors=anchors
     )
 
 

@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..jobs import config
 from .api import router as api_router
+from .auth_api import SessionMiddleware, router as auth_router
 from .brush_order_api import router as brush_order_router
 from .brush_order_refresh import router as brush_order_refresh_router
 from .brush_order_write_api import router as brush_order_write_router
@@ -32,7 +33,10 @@ from .chat_api import router as chat_router
 from .inventory_api import router as inventory_router
 from .inventory_refresh import router as inventory_refresh_router
 from .ops_daily_api import router as ops_daily_router
+from .ops_daily_refresh import router as ops_daily_refresh_router
 from .ops_daily_write_api import router as ops_daily_write_router
+from .pop_inventory_api import router as pop_inventory_router
+from .pop_inventory_refresh import router as pop_inventory_refresh_router
 
 # FRONTEND_DIST：前端 npm run build 的产物目录，生产模式下页面全部由这里提供
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -52,13 +56,23 @@ app.add_middleware(
 # xlsx 导出本身是 zip 容器压不动但无害；minimum_size=1024 跳过小响应。
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
+# 整站登录门：未配登录口令时完全放行（needs_session 返回 False），
+# 配了口令则所有 /api/* 数据端点要求 X-Session-Token。放行 /api/auth/* 自身。
+app.add_middleware(SessionMiddleware)
+
 # 业务 API 路由（/api/manifest、/api/module/...、/api/refresh 等）
 app.include_router(api_router)
+# 登录门自身（/api/auth/status、/api/auth/login）：公开，必须挂在 SPA 回退之前
+app.include_router(auth_router)
 # 库存管理 API（/api/inventory/...）
 app.include_router(inventory_router)
 # 库存手动刷新（/api/inventory/refresh）：**写库**端点，与上面的纯查询路由分开注册，
 # 便于一眼看清「哪些库存端点会写库」。它与 /api/refresh 的区别：只跑库存链路，不碰 POP 单品数据。
 app.include_router(inventory_refresh_router)
+# POP 店铺库存（/api/inventory-pop/{meta,summary,matrix,rows}）：只读，独立于自营链路。
+app.include_router(pop_inventory_router)
+# POP 库存手动刷新（/api/inventory-pop/refresh）：写库端点，与只读分开注册。
+app.include_router(pop_inventory_refresh_router)
 # AI 对话（/api/chat/...：config / completions SSE / 报告导出）。
 # 与业务路由平行注册；chat 链路对数据库只读（spec：.scratch/ai-chat/spec.md）。
 app.include_router(chat_router)
@@ -69,6 +83,9 @@ app.include_router(ops_daily_router)
 # 分开注册，一眼看清「哪些 ops 端点会写库」（同 ADR-0021 的库存刷新边界）。
 # ⚠️ 同样必须挂在 SPA 回退路由之前，否则 POST 之外的 GET /revision 会被吞成 index.html。
 app.include_router(ops_daily_write_router)
+# 店铺运营数据手动刷新（/api/ops-daily/refresh）：重读月报 + 日报目录并幂等导入，
+# 与 /api/refresh 的全量批处理分开（不碰 POP / 库存链路，与 ADR-0033 夜链日报共用导入函数）。
+app.include_router(ops_daily_refresh_router)
 # 刷单数据（/api/brush-order/{meta,data,shops,warnings}）：只读 brush_* 表，
 # 与 ops-daily / 库存是三条独立链路。⚠️ 同样必须挂在 SPA 回退路由之前。
 app.include_router(brush_order_router)
@@ -88,12 +105,18 @@ app.include_router(brush_order_refresh_router)
 @app.on_event("startup")
 def _init_db_schema() -> None:
     """应用启动时幂等建表，保证 daily_detail / processed_file / inventory_daily 存在。"""
-    from ..jobs.db import ensure_erp_map_schema, ensure_inventory_schema, ensure_schema
+    from ..jobs.db import (
+        ensure_erp_map_schema,
+        ensure_inventory_schema,
+        ensure_pop_inventory_schema,
+        ensure_schema,
+    )
 
     try:
         ensure_schema()
         ensure_inventory_schema()
         ensure_erp_map_schema()
+        ensure_pop_inventory_schema()
     except Exception as e:  # noqa: BLE001
         print(f"[db] 启动建表失败（不影响页面）：{type(e).__name__}: {e}")
 

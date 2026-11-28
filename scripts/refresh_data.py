@@ -132,6 +132,38 @@ def brush_ingest_step() -> str:
             conn.close()
 
 
+def ops_daily_daily_step() -> str:
+    """夜链附加环节：导入店铺运营数据的日报（单日快照）到 ``ops_shop_daily``。
+
+    与 brush 同理：日报是**后加的独立增量链路**（日报字段是月报的子集，按列合并，
+    见 ADR-0033）。若让它拖垮整链，一个坏日报文件就会让运营数据页停更，还会触发
+    计划任务的误报警。⚠️ 因此这里刻意**捕获一切异常**并降级成日志，真实故障要看
+    ``OPS-DAILY-DAILY FAIL`` 这行，而不是退出码。
+
+    Returns:
+        str: 一行以 ``OPS-DAILY-DAILY `` 开头的结果文本，供 log() 落盘。
+    """
+    try:
+        from backend.jobs.ops_daily import get_conn
+        from backend.jobs.ops_daily_daily import import_daily
+    except Exception as e:  # noqa: BLE001 —— 依赖缺失同样只降级，不拖垮主链
+        return f"OPS-DAILY-DAILY SKIP (import: {type(e).__name__}: {e})"
+
+    conn = None
+    try:
+        conn = get_conn()
+        r = import_daily(conn)
+        return (
+            f"OPS-DAILY-DAILY OK files={len(r['files'])} rows={r['rows']} "
+            f"skipped={r['skipped']} failed={r['failed']} warnings={len(r['warnings'])}"
+        )
+    except Exception as e:  # noqa: BLE001
+        return f"OPS-DAILY-DAILY FAIL ({type(e).__name__}: {e})"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def log_rotation_step() -> str:
     """夜链收尾：轮转 logs/*.log，只留最近 7 天。失败只记日志、不改退出码（同 brush）。
 
@@ -159,6 +191,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="刷新 JD 数据（跑批处理 + 可选通知服务）")
     parser.add_argument("--no-post", action="store_true", help="跳过向服务 POST 刷新通知")
     parser.add_argument("--no-brush", action="store_true", help="跳过刷单（补单）表导入附加环节")
+    parser.add_argument("--no-ops-daily-daily", action="store_true", help="跳过店铺运营数据日报导入附加环节")
     parser.add_argument("--no-clean", action="store_true", help="跳过 logs 日志轮转（保留最近 7 天）")
     parser.add_argument("--url", default=DEFAULT_URL, help=f"刷新接口地址，默认 {DEFAULT_URL}")
     parser.add_argument("--post-timeout", type=float, default=DEFAULT_POST_TIMEOUT, help="POST 超时秒数")
@@ -196,6 +229,10 @@ def main() -> int:
     if not args.no_brush:
         # 附加链路：放在主链之后、通知服务之前，无论 OK/FAIL/SKIP 都不影响退出码
         log(brush_ingest_step())
+
+    if not args.no_ops_daily_daily:
+        # 附加链路：店铺运营数据日报增量，同样无论 OK/FAIL/SKIP 都不影响退出码
+        log(ops_daily_daily_step())
 
     if not args.no_post:
         log(best_effort_post(args.url, args.post_timeout))

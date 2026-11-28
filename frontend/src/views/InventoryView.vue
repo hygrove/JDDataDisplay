@@ -3,7 +3,7 @@
 //
 // 配色：本视图根节点把 --color-brand 等重写为克制蓝（#2563eb），与全站红品牌隔离，
 // 严格对齐 preview/inventory_ui 的 StockHub 浅色 SaaS 风格（白底 / 极浅灰 / 弱阴影 / 单一蓝点缀）。
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import {
   fetchInventoryAlerts,
   fetchInventoryDistributions,
@@ -27,14 +27,50 @@ import type {
   InventorySlowCity,
 } from "../types";
 import { refreshSummary, refreshVerifyWarning } from "../modules/inventory";
+import { foldPageItems } from "../modules/pager";
 import AlertCityStrip from "../components/inventory/AlertCityStrip.vue";
 import InventoryDistCards from "../components/inventory/InventoryDistCards.vue";
 import InventoryMetricPanel from "../components/inventory/InventoryMetricPanel.vue";
 import InventoryMatrixTable from "../components/inventory/InventoryMatrixTable.vue";
 import RestockPanel from "../components/inventory/RestockPanel.vue";
+import PopInventoryView from "./PopInventoryView.vue";
 
 /** 库存元信息（指标清单 + 城市/店铺/日期）。 */
 const meta = ref<InventoryMeta | null>(null);
+
+/**
+ * 当前库存系统：自营（self，默认） / POP 店铺（pop）。
+ *
+ * @remarks
+ * 与 POP 单品明细长表（daily_detail 的「POP」）**不是一回事**——那是单品销售明细；
+ * 这里指店铺经营类型（self=自营 / pop=POP 店铺）。切换会写 `?sys=pop` 到 URL
+ * 用 `history.replaceState`（不触发 router 导航，避免 beforeEach 重新点亮遮罩），
+ * 刷新页面后仍停留在所选系统。
+ */
+const sys = ref<"self" | "pop">(
+  new URLSearchParams(window.location.search).get("sys") === "pop" ? "pop" : "self",
+);
+const isSelf = computed(() => sys.value === "self");
+const isPop = computed(() => sys.value === "pop");
+
+/**
+ * 切换系统：写 URL 并交给 v-if 重新挂载目标视图（各视图自管数据加载）。
+ *
+ * @remarks
+ * ⚠️ 第二个参数必须传 `window.history.state`，**不能传 null**：
+ * null 会把 vue-router 挂在当前历史条目上的状态（back/forward/position/scroll）
+ * 抹掉 ⇒ 之后浏览器「前进」时 popstate 拿到 `state === null`，
+ * vue-router 的 popStateHandler 会走 `else replace(to)` 分支（而不是正常前进），
+ * 路由的 position 计数也失真。vue-router 自己在 push() 里就有这条 dev 警告。
+ */
+function switchSys(next: "self" | "pop"): void {
+  if (sys.value === next) return;
+  sys.value = next;
+  const url = new URL(window.location.href);
+  if (next === "pop") url.searchParams.set("sys", "pop");
+  else url.searchParams.delete("sys");
+  window.history.replaceState(window.history.state, "", url.toString());
+}
 /** 明细 + 合计响应。 */
 const data = ref<InventoryPagedRows | null>(null);
 /** 结构分布（概览卡数据源）。 */
@@ -131,40 +167,11 @@ const totalPages = computed(() =>
 );
 
 /**
- * 分页条里的一项：具体页码，或「省略号」占位（不可点）。
- */
-type PageItem = number | "gap";
-
-/**
  * 页码按钮序列：首末页 + 当前页及其左右邻页恒显，中间折叠为省略号。
  *
- * @remarks
- * 折叠不是「只留 1/总页数」那种激进做法：先取 `{1, tp, cur-1, cur, cur+1}`，
- * 相邻两项间距为 1 时不出现省略号、间距为 2 时直接把中间那页补出来，
- * 只有真的被折叠掉 ≥3 页才渲染一个「…」占位。
- * 这样短序列（≤7 页）永远是全量页码，不需要再单独分支。
+ * 算法收敛到 `pager.foldPageItems`（与 POP 明细共用，避免三处拷贝漂移）。
  */
-const pageItems = computed<PageItem[]>(() => {
-  const tp = totalPages.value;
-  const cur = page.value;
-  if (tp <= 1) return [1];
-  const picked = new Set<number>([1, tp, cur]);
-  if (cur - 1 >= 1) picked.add(cur - 1);
-  if (cur + 1 <= tp) picked.add(cur + 1);
-  const nums = [...picked].sort((a, b) => a - b);
-  const out: PageItem[] = [];
-  let prev = 0;
-  for (const n of nums) {
-    if (prev && n - prev > 1) {
-      // 只差 1 页就别放省略号了，直接把这一页列出来更好点
-      if (n - prev === 2) out.push(prev + 1);
-      else out.push("gap");
-    }
-    out.push(n);
-    prev = n;
-  }
-  return out;
-});
+const pageItems = computed(() => foldPageItems(page.value, totalPages.value));
 
 /**
  * 信息列筛选项候选：直接复用概览卡的结构分布（三级类目 / 销售员 / 上下柜状态）。
@@ -506,24 +513,60 @@ const refreshBtnText = computed<string>(() =>
 /** 状态胶囊的样式类：按状态取对配色。 */
 const refreshPillClass = computed<string>(() => `inv-refresh-pill is-${refreshState.value}`);
 
-onMounted(async () => {
-  // 路由级遮罩交棒（与 SpuAnalysisView 同一套约定）：chunk 已下载解析、
-  // 组件挂载完毕，撤掉全屏遮罩；数据等待期由下方骨架屏（v-if="!data"）接管。
-  ui.setNavigating(false);
+/**
+ * 加载自营库存数据（meta → 明细）。
+ *
+ * @remarks
+ * ⛔ **不能只挂在 onMounted 上**：自营内容是本组件**内联**渲染的，切换系统只是换
+ * `v-if` 分支，父组件本身不会卸载重挂 ⇒ onMounted 不会二次触发。
+ * 后果：以 `?sys=pop` 直入时（onMounted 里 isSelf=false，自营数据根本没拉），
+ * 再切回自营 ⇒ meta/data 恒为 null ⇒ 页面永远停在骨架屏（用户截图即此症状）。
+ * POP 侧不受此影响：它是独立组件，`v-else` 切换会真的卸载重挂 → 自带 onMounted。
+ */
+async function loadSelf(): Promise<void> {
   try {
     await loadMeta();
     await loadData();
   } catch (e) {
     error.value = String(e);
   }
+}
+
+onMounted(async () => {
+  // 路由级遮罩交棒（与 SpuAnalysisView 同一套约定）：chunk 已下载解析、
+  // 组件挂载完毕，撤掉全屏遮罩；数据等待期由下方骨架屏（v-if="!data"）接管。
+  ui.setNavigating(false);
+  // POP 模式下不拉自营数据：由 PopInventoryView 自管加载，这里只做遮罩交棒。
+  if (!isSelf.value) return;
+  await loadSelf();
+});
+
+/**
+ * 切到自营时补拉数据（POP → 自营）。
+ *
+ * @remarks
+ * 每次切回自营都重新拉，与 POP 侧语义对称（POP 每次进入都重新加载），避免自营数据
+ * 在停留期间变旧。已有数据不会闪空：loadData 期间 `data` 保持旧值，表格继续渲染，
+ * 只在「共 N 条」那一行显示「加载中…」。
+ */
+watch(isSelf, (nowSelf) => {
+  if (!nowSelf) return;
+  void loadSelf();
 });
 </script>
 
 <template>
-  <div class="inv" data-testid="inv-view">
-    <header class="inv-head">
+  <div class="inv" :class="{ 'is-pop': isPop }" data-testid="inv-view">
+    <!-- 顶部系统切换器（居中）：自营库存 / POP 店铺（与 POP 单品明细长表的「POP」无关，此处指店铺经营类型） -->
+    <div class="inv-sys-switch" data-testid="inv-sys-switch" role="tablist" aria-label="库存系统切换">
+      <button :class="{ on: isSelf }" data-testid="inv-sys-self" @click="switchSys('self')">自营库存</button>
+      <button :class="{ on: isPop }" data-testid="inv-sys-pop" @click="switchSys('pop')">POP 库存</button>
+    </div>
+
+    <template v-if="isSelf">
+      <header class="inv-head">
       <div>
-        <h1 class="inv-title">库存管理</h1>
+        <h1 class="inv-title">自营库存</h1>
         <p class="inv-sub">多门店 · 多城市现货 / 周转 / 出库矩阵 · 库存预警</p>
       </div>
       <!-- 手动刷新（2026-10-31 新增）：只重跑库存链路（摄入 + 缩略图 + 快照淘汰），
@@ -801,6 +844,8 @@ onMounted(async () => {
         </div>
         <RestockPanel ref="restockRef" :shop="shop" :keyword="keyword" />
       </template>
+    </template>
+    <PopInventoryView v-else />
     </div>
 </template>
 
@@ -836,6 +881,51 @@ onMounted(async () => {
      滚轮下拉可完整看到概览卡 → 筛选条 → 矩阵表底部（合计行）。 */
   min-height: 100%;
   box-sizing: border-box;
+}
+/* POP 模式下，把 .inv 根节点的品牌族切到淡绿：此时自营内容不渲染（v-if="isSelf"），
+   只剩顶部切换器可见，切色让它与下方淡绿的 PopInventoryView 视觉一致。
+   PopInventoryView 的 .pop 也定义同族淡绿（自包含），两处同值、不冲突。 */
+.inv.is-pop {
+  --color-brand: #3f9d4f;
+  --color-brand-dark: #359043;
+  --color-brand-darker: #2b7a38;
+  --color-brand-tint: #eaf7ee;
+  --color-brand-tint-2: #f0f9f2;
+  --color-brand-border: #bfe7c9;
+  --color-brand-border-2: #d7f0de;
+  --color-bg: #f7fbf8;
+}
+/* ---------- 顶部系统切换器（自营 / POP，居中） ---------- */
+.inv-sys-switch {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 16px;
+}
+.inv-sys-switch button {
+  border: 1px solid var(--color-border-2);
+  background: var(--color-surface);
+  padding: 8px 24px;
+  font-size: calc(13.5px * var(--font-scale));
+  font-weight: 600;
+  color: var(--color-text-3);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.inv-sys-switch button:first-child {
+  border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+  border-right: none;
+}
+.inv-sys-switch button:last-child {
+  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  border-left: none;
+}
+.inv-sys-switch button:hover {
+  color: var(--color-brand);
+}
+.inv-sys-switch button.on {
+  background: var(--color-brand);
+  border-color: var(--color-brand);
+  color: #fff;
 }
 .inv-head {
   display: flex;

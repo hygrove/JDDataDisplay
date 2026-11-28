@@ -15,12 +15,12 @@
   本模块只做校验与鉴权（jobs 层因此仍可 CLI 直跑）。⛔ 在这里写裸 SQL：绕过
   jobs 就绕过了「``is_manual=1``」与「删除即登记墓碑」两道语义，手工记录会被
   20:15 夜链的下次导入静默冲掉。
-- **口令体系复用、令牌受众独立**（2026-11-25 拍板）：读同一份 ``.env`` 的
-  ``JD_OPS_WRITE_PASSWORD`` 与 ``JD_OPS_TOKEN_TTL``，但签名 payload 前缀换成
-  ``"jd-brush-write|"``（ops 是 ``"jd-ops-daily-write|"``）⇒ 两边的令牌互不可用。
-  受众常量在本文件、``_password()/_ttl_seconds()`` 从 ops 借：⛔ 复制 .env 解析——
-  那套「成对引号剥离 / 非数字 TTL 不能让服务起不来 / 每次请求现读」的细节踩坑
-  修过好几轮，抄一份就等于埋一份。
+- **口令体系复用、令牌受众独立**（2026-11-25 拍板）：读同一份 ``auth.json`` 的
+  ``write_password`` 与 ``write_token_ttl_seconds``（环境变量可覆盖），但签名 payload
+  前缀换成 ``"jd-brush-write|"``（ops 是 ``"jd-ops-daily-write|"``）⇒ 两边令牌互不可用。
+  受众常量在本文件、``_password()/_ttl_seconds()`` 从 ops 借：⛔ 复制口令/TTL 解析——
+  那套「非数字 TTL 不能让服务起不来 / 每次请求现读」的细节踩坑修过好几轮，
+  抄一份就等于埋一份。
 - **``order_no`` 是行身份**：格式 ``^\\d{6,20}$``；与现存行、墓碑集合分别查重，
   返回 422 且**逐字段**给错误（``detail.fields``），供弹层把红字落在对应输入框。
 - **变更审计本次不做**（已拍板）：不引入 ops 的 ``revision`` 乐观锁——本模块是
@@ -32,8 +32,8 @@
   本端点只写 ``brush_*`` 表，指纹若变必是外部并发写入（如计划任务撞车），
   回滚反而会掩盖那次写入。所以定位是「把静默的数据真相破坏变成响亮的运维告警」，
   ⛔ 对外宣称能撤销。
-- 口令来源：环境变量 ``JD_OPS_WRITE_PASSWORD`` → 仓库根 ``.env`` → None。
-  都没有时写端点一律 503，⛔ 静默放开；代码内**无默认密码**。
+- 口令来源：环境变量 ``JD_OPS_WRITE_PASSWORD`` → 仓库根 ``auth.json`` 的
+  ``write_password`` → None。都没有时写端点一律 503，⛔ 静默放开；代码内**无默认密码**。
 
 ⚠️ 安全边界：单端口 HTTP 无 TLS，口令与令牌在网络上明文传输，内网/本机可接受，
 公网暴露等于无防护。
@@ -57,7 +57,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ..jobs import brush_order
-from .ops_daily_write_api import (  # 同形状 + 同一套 .env 口令/TTL 读取，⛔ 复制解析逻辑
+from .ops_daily_write_api import (  # 同形状 + 同一套 auth_config 口令/TTL 读取，⛔ 复制解析逻辑
     AuthIn,
     AuthOut,
     _TOKEN_HEADER,
@@ -171,7 +171,7 @@ def _require_write(token: str | None) -> None:
     if not _password():
         raise HTTPException(
             status_code=503,
-            detail="服务端未配置写密码（仓库根 .env / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
+            detail="服务端未配置写密码（auth.json 的 write_password / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
         )
     if not _token_valid(token):
         raise HTTPException(
@@ -293,7 +293,7 @@ def authenticate(body: AuthIn) -> AuthOut:
     if not configured:
         raise HTTPException(
             status_code=503,
-            detail="服务端未配置写密码（仓库根 .env / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
+            detail="服务端未配置写密码（auth.json 的 write_password / 环境变量 JD_OPS_WRITE_PASSWORD），写操作已禁用",
         )
     # compare_digest 对 str 只支持 ASCII，中文口令必须先编码成 bytes（ops 踩过）
     if not hmac.compare_digest(body.password.encode("utf-8"), configured.encode("utf-8")):

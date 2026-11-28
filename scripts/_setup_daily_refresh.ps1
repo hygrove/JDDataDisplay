@@ -1,11 +1,12 @@
-# JD Visualization - one-click installer for the daily 20:15 data refresh task.
+# JD Visualization - one-click installer for the daily data refresh task.
+# The refresh time comes from schedule.config.ps1 (single source of truth).
 # Creates/updates scheduled task JDViz_DailyRefresh. Must run elevated (the .bat wrapper
 # triggers the UAC prompt).
 #
 # Idempotency (convergent, so repeated double-clicks are safe):
-#   * task missing                      -> create it at 20:15
-#   * task exists AND already at 20:15  -> do nothing (this is the "ignore" case)
-#   * task exists but at a wrong time   -> bring it back to 20:15 (e.g. the old 03:00 task)
+#   * task missing                       -> create it at the configured time
+#   * task exists at the configured time -> do nothing (this is the "ignore" case)
+#   * task exists at a different time    -> bring it back to the configured time
 # After the first corrective run, every later click is a no-op.
 #
 # NOTE: keep this file pure ASCII. PowerShell 5.1 reads .ps1 as ANSI/GBK, so UTF-8
@@ -16,6 +17,8 @@ $logDir = Join-Path $root "logs"
 $logFile = Join-Path $logDir "task_setup.log"
 $taskName = "JDViz_DailyRefresh"
 $ps1 = Join-Path $PSScriptRoot "refresh_daily.ps1"
+# Single source of truth: change $RefreshAt in schedule.config.ps1 only.
+. (Join-Path $PSScriptRoot "schedule.config.ps1")
 
 function Write-Log($m) {
     if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
@@ -35,7 +38,7 @@ function Register-RefreshTask {
     $action = New-ScheduledTaskAction -Execute "PowerShell.exe" `
         -Argument "-ExecutionPolicy Bypass -NoProfile -File `"$ps1`"" `
         -WorkingDirectory $root
-    $trigger = New-ScheduledTaskTrigger -Daily -At "20:15"
+    $trigger = New-ScheduledTaskTrigger -Daily -At $RefreshAt
     # SYSTEM: no password to store, and it runs even when nobody is logged in.
     # (Do not hardcode a username here - that would break on another machine.)
     $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
@@ -50,27 +53,28 @@ $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if (-not $existing) {
     try {
         Register-RefreshTask
-        Write-Log "CREATED OK (daily 20:15, SYSTEM)"
-        Write-Output "Created scheduled task '$taskName': runs daily at 20:15."
+        Write-Log "CREATED OK (daily $RefreshAt, SYSTEM)"
+        Write-Output "Created scheduled task '$taskName': runs daily at $RefreshAt."
     } catch {
         Write-Log "CREATE ERROR: $_"
         Write-Output "Failed to create task: $_"
         exit 1
     }
 } else {
-    # Does any trigger already point at 20:15?
+    # StartBoundary is stored in UTC, so compare after converting to local time.
+    # Matching the raw string would never match "23:15" (stored as "T15:15:00Z").
     $match = $false
     foreach ($t in $existing.Triggers) {
-        if ($t.StartBoundary -like "*T20:15*") { $match = $true; break }
+        if (([datetime]$t.StartBoundary).ToLocalTime().ToString("HH:mm") -eq $RefreshAt) { $match = $true; break }
     }
     if ($match) {
-        Write-Log "ALREADY OK (daily 20:15) -> skipped, no changes"
-        Write-Output "Task '$taskName' already exists at 20:15. Nothing to do."
+        Write-Log "ALREADY OK (daily $RefreshAt) -> skipped, no changes"
+        Write-Output "Task '$taskName' already exists at $RefreshAt. Nothing to do."
     } else {
         try {
             Register-RefreshTask
-            Write-Log "UPDATED OK -> moved to daily 20:15"
-            Write-Output "Task '$taskName' existed with a different schedule; updated to daily 20:15."
+            Write-Log "UPDATED OK -> moved to daily $RefreshAt"
+            Write-Output "Task '$taskName' existed with a different schedule; updated to daily $RefreshAt."
         } catch {
             Write-Log "UPDATE ERROR: $_"
             Write-Output "Failed to update task: $_"

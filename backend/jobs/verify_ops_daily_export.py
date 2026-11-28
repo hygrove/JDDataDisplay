@@ -40,6 +40,14 @@ _TMP = tempfile.mkdtemp(prefix="ops_export_verify_")
 os.environ["JD_DATA_DIR"] = os.path.join(_TMP, "data")
 os.environ["JD_DB_PATH"] = os.path.join(_TMP, "data", "app.db")
 
+# 登录门（ADR-0035）旁路：本脚本只验只读契约/ETL，不需要登录门；把口令配置指向
+# 不存在的临时文件 ⇒ read_config() 返回 {} ⇒ needs_session() 恒 False（⛔ 不碰真实 auth.json）。
+os.environ.pop("JD_LOGIN_PASSWORD", None)
+os.environ["JD_AUTH_CONFIG_FILE"] = os.path.join(
+    tempfile.mkdtemp(prefix="jd-noauth-"), "auth.json"
+)
+
+
 from fastapi.testclient import TestClient  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
 

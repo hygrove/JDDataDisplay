@@ -10,14 +10,15 @@ _IncludedRouter 条目，按 r.path 数路由会得到 0），全程不碰生产
 环境变量在 import backend.* **之前**设置——``config.DB_PATH`` 是导入期常量，
 进程起来后再改环境变量无效（这是本脚本最容易踩的坑）。
 
-覆盖：密码 / 令牌 / 过期 / 未配置禁用、本地 .env 密码读取（改文件即时生效）、
-令牌有效期 5 小时默认与 .env 可配（环境变量优先 / 非法值容错 / 60 秒下限）、
+覆盖：密码 / 令牌 / 过期 / 未配置禁用、auth.json 口令读取（改文件即时生效）、
+令牌有效期 5 小时默认与 auth.json 可配（环境变量优先 / 非法值容错 / 60 秒下限）、
 原子列白名单、派生列拒绝、人工修订标记、删除墓碑、revision 单调递增与
 乐观锁 409、受保护表指纹、/data 下发 id 与 revision、response_model 与 OpenAPI。
 """
 from __future__ import annotations
 
 import base64
+import json
 import os
 import shutil
 import sys
@@ -30,12 +31,12 @@ _TMP_DIR = tempfile.mkdtemp(prefix="jd-ops-write-verify-")
 os.environ["JD_DATA_DIR"] = _TMP_DIR
 os.environ["JD_DB_PATH"] = os.path.join(_TMP_DIR, "app.db")
 # ⚠️ 仅本脚本临时库用的**假密码**（含中文，专门验证 compare_digest 必须先编码成
-#    bytes 的坑），不是任何真实凭证。生产密码来自仓库根 .env（本地、不入仓），
+#    bytes 的坑），不是任何真实凭证。生产口令来自仓库根 auth.json（本地、不入仓），
 #    环境变量同名键可覆盖；本脚本刻意两者都用临时值，全程不碰真实凭证。
 os.environ["JD_OPS_WRITE_PASSWORD"] = "TEST_ONLY_NOT_A_SECRET_中文-123"
 os.environ["JD_OPS_TOKEN_TTL"] = "7200"
-# 本地密码配置文件的测试副本放临时目录：⛔ 断言全程不碰仓库根真实 .env。
-os.environ["JD_OPS_PASSWORD_FILE"] = os.path.join(_TMP_DIR, "ops-test.env")
+# 口令配置文件的测试副本放临时目录：⛔ 断言全程不碰仓库根真实 auth.json。
+os.environ["JD_AUTH_CONFIG_FILE"] = os.path.join(_TMP_DIR, "ops-test-auth.json")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -45,7 +46,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from backend.app.main import app  # noqa: E402
 from backend.app import ops_daily_write_api as write_api  # noqa: E402
-from backend.jobs import config, ops_daily  # noqa: E402
+from backend.jobs import auth_config, config, ops_daily  # noqa: E402
+
+AUTH_FILE = Path(os.environ["JD_AUTH_CONFIG_FILE"])
 
 PASS = 0
 FAIL = 0
@@ -69,6 +72,11 @@ def eq(actual, expected, label: str) -> None:
     else:
         FAIL += 1
         print(f"FAIL  {label}\n      期望 {expected!r}\n      实际 {actual!r}")
+
+
+def write_cfg(data: dict) -> None:
+    """写临时 auth.json（JSON）；用 dict 覆盖键，模拟「改配置文件即时生效」。"""
+    AUTH_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def main() -> int:
@@ -340,36 +348,37 @@ def main() -> int:
         )
         check(bool(schema), f"{method.upper()} {p} 的 200 响应有 schema（response_model 生效）")
 
-    # ---- 14. 本地 .env 配置文件（2026-11-09 补记） ----
-    # JD_OPS_PASSWORD_FILE 已在顶部指向临时目录，⛔ 全程不碰仓库根真实 .env。
-    pw_file = write_api._password_file()
-    eq(pw_file.parent, Path(_TMP_DIR), "测试密码文件在临时目录（没碰真实 .env）")
-    pw_file.write_text(
-        "# 本地配置\nJD_OPS_WRITE_PASSWORD='文件里的密码'\n", encoding="utf-8"
+    # ---- 14. auth.json 口令配置（2026-11-28 从 .env 收敛） ----
+    # JD_AUTH_CONFIG_FILE 已在顶部指向临时目录，⛔ 全程不碰仓库根真实 auth.json。
+    eq(
+        str(auth_config.config_path()),
+        os.path.join(_TMP_DIR, "ops-test-auth.json"),
+        "测试口令文件在临时目录（没碰真实 auth.json）",
     )
+    write_cfg({"write_password": "文件里的密码"})
     os.environ.pop("JD_OPS_WRITE_PASSWORD")
-    eq(write_api._password(), "文件里的密码", "环境变量为空时从 .env 读密码（去掉成对引号）")
+    eq(write_api._password(), "文件里的密码", "环境变量为空时从 auth.json 读写口令")
     eq(
         client.post("/api/ops-daily/auth", json={"password": "文件里的密码"}).status_code,
         200,
-        "文件里的密码能换到令牌",
+        "文件里的口令能换到令牌",
     )
     eq(
         client.get("/api/ops-daily/revision").json()["write_enabled"],
         True,
-        "有文件密码时 /revision 报 write_enabled=true",
+        "有文件口令时 /revision 报 write_enabled=true",
     )
     # 改文件即时生效，不需要重启服务
-    pw_file.write_text("JD_OPS_WRITE_PASSWORD=新密码\n", encoding="utf-8")
+    write_cfg({"write_password": "新密码"})
     eq(write_api._password(), "新密码", "改文件后下次请求即生效（无需重启）")
     eq(
         client.post("/api/ops-daily/auth", json={"password": "文件里的密码"}).status_code,
         401,
-        "改密码后旧密码立即失效",
+        "改口令后旧口令立即失效",
     )
     # 文件缺失 ⇒ 禁用所有写端点
-    pw_file.unlink()
-    eq(write_api._password(), None, "文件缺失 ⇒ 无密码")
+    AUTH_FILE.unlink()
+    eq(write_api._password(), None, "文件缺失 ⇒ 无口令")
     eq(client.post("/api/ops-daily/rows", json=payload).status_code, 503, "文件缺失 ⇒ 写端点 503")
     eq(
         client.get("/api/ops-daily/revision").json()["write_enabled"],
@@ -378,24 +387,22 @@ def main() -> int:
     )
     # 环境变量优先级最高（容器 / CI 覆盖本地文件）
     os.environ["JD_OPS_WRITE_PASSWORD"] = "环境变量优先"
-    pw_file.write_text("JD_OPS_WRITE_PASSWORD=文件值\n", encoding="utf-8")
+    write_cfg({"write_password": "文件值"})
     eq(write_api._password(), "环境变量优先", "环境变量优先于本地文件")
-    # 注释行 / 空值都不算密码
-    pw_file.write_text(
-        "# JD_OPS_WRITE_PASSWORD=注释里的值\nJD_OPS_WRITE_PASSWORD=\n", encoding="utf-8"
-    )
+    # 空字符串键不算口令
+    write_cfg({"write_password": ""})
     os.environ.pop("JD_OPS_WRITE_PASSWORD")
-    eq(write_api._password(), None, "注释行不算密码，空值也不算")
+    eq(write_api._password(), None, "空字符串不算口令")
     os.environ["JD_OPS_WRITE_PASSWORD"] = "TEST_ONLY_NOT_A_SECRET_中文-123"
 
-    # ---- 15. 令牌有效期 5 小时 + .env 可配（2026-11-10 用户拍板） ----
-    # 与密码同一套优先级：环境变量 > 本地 .env > 默认；两者都每次请求现读。
-    eq(write_api._DEFAULT_TTL, 18000, "默认令牌有效期 18000 秒 = 5 小时")
+    # ---- 15. 令牌有效期 5 小时 + auth.json 可配（2026-11-10 用户拍板） ----
+    # 与口令同一套优先级：环境变量 > auth.json.write_token_ttl_seconds > 默认；每次请求现读。
+    eq(auth_config._DEFAULT_TTL, 18000, "默认令牌有效期 18000 秒 = 5 小时")
     eq(write_api._ttl_seconds(), 7200, "环境变量 JD_OPS_TOKEN_TTL 优先（脚本顶部设 7200）")
 
     os.environ.pop("JD_OPS_TOKEN_TTL")
-    pw_file.write_text("JD_OPS_TOKEN_TTL=3600\n", encoding="utf-8")
-    eq(write_api._ttl_seconds(), 3600, "环境变量未设时从 .env 读 TTL")
+    write_cfg({"write_token_ttl_seconds": 3600})
+    eq(write_api._ttl_seconds(), 3600, "环境变量未设时从 auth.json 读 TTL")
     auth_ttl = client.post(
         "/api/ops-daily/auth",
         json={"password": os.environ["JD_OPS_WRITE_PASSWORD"]},
@@ -411,15 +418,13 @@ def main() -> int:
         "expires_at 与 ttl_seconds 来自同一次求值（响应不自相矛盾）",
     )
 
-    pw_file.write_text("JD_OPS_TOKEN_TTL=18000\n", encoding="utf-8")
-    eq(write_api._ttl_seconds(), 18000, "改 .env 的 TTL 下次求值即生效（无需重启）")
-    pw_file.write_text("# JD_OPS_TOKEN_TTL=999\n", encoding="utf-8")
-    eq(write_api._ttl_seconds(), 18000, "注释行不算 TTL，键缺失回退默认 5 小时")
-    pw_file.write_text("JD_OPS_TOKEN_TTL=不是数字\n", encoding="utf-8")
+    write_cfg({"write_token_ttl_seconds": 18000})
+    eq(write_api._ttl_seconds(), 18000, "改 auth.json 的 TTL 下次求值即生效（无需重启）")
+    write_cfg({"write_token_ttl_seconds": "不是数字"})
     eq(write_api._ttl_seconds(), 18000, "非数字 TTL 回退默认，不让服务起不来")
-    pw_file.write_text("JD_OPS_TOKEN_TTL=0\n", encoding="utf-8")
+    write_cfg({"write_token_ttl_seconds": 0})
     eq(write_api._ttl_seconds(), 60, "TTL 下限 60 秒（防手滑填 0 变永不过期）")
-    pw_file.write_text("JD_OPS_TOKEN_TTL=3600\n", encoding="utf-8")
+    write_cfg({"write_token_ttl_seconds": 3600})
     os.environ["JD_OPS_TOKEN_TTL"] = "不是数字"
     eq(write_api._ttl_seconds(), 3600, "非法环境变量被跳过，继续用文件值")
     os.environ["JD_OPS_TOKEN_TTL"] = "7200"

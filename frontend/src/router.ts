@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory } from "vue-router";
 import { useUiStore } from "./stores/ui";
+import { getSessionToken } from "./auth";
+import { isLoginGateActive } from "./modules/auth";
 
 // 视图懒加载：首屏不加载非必要模块代码。
 // 尤其 SpuAnalysisView 依赖 echarts（体积大），必须懒加载，否则会拖慢首屏。
@@ -11,6 +13,8 @@ const InventoryView = () => import("./views/InventoryView.vue");
 const OpsDailyView = () => import("./views/OpsDailyView.vue");
 // 刷单数据：独立页（补单记录自成一套数据口径，不挂 manifest），懒加载独立 chunk。
 const BrushOrderView = () => import("./views/BrushOrderView.vue");
+// 登录页：首屏关键路径，同步引入（不懒加载），避免未登录时被懒加载 chunk 拖慢。
+import LoginView from "./views/LoginView.vue";
 
 // 首页空白占位（App.vue 会在拉到 manifest 后自动跳转到第一个模块）。
 // ⚠️ 必须用 render 函数而不是 template 字符串：生产构建用的是 runtime-only 版本 Vue，
@@ -39,6 +43,8 @@ const HomeBlank = { render: () => null };
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
+    // 登录页（公开）：服务端未配口令时由 LoginView 自动放行到目标页。
+    { path: "/login", name: "login", component: LoginView },
     { path: "/", name: "home", component: HomeBlank },
     {
       path: "/module/:moduleId",
@@ -77,14 +83,16 @@ export const router = createRouter({
   ],
 });
 
-// 路由级加载遮罩：懒加载 chunk 的四个独立页，点击跳转后要等 chunk 下载+解析，
+// 路由级加载遮罩：懒加载 chunk 的页面，点击跳转后要等 chunk 下载+解析，
 // 这段时间内目标组件还没挂载、自身遮罩不会出现。这里在「跳转一开始」就亮起
 // 全屏遮罩，组件挂载后再由目标视图 onMounted 把 navigating 复位（交棒给页面
 // 自身的骨架屏 / 遮罩）：
 // - spu-analysis：依赖 echarts 的大 chunk；
 // - inventory：库存页 chunk + 首屏数据接口（meta + 三接口并发）；
 // - ops-daily：新页 chunk + 首屏 meta / data 并发；
-// - brush-order：刷单页 chunk + 首屏 meta / data 并发。
+// - brush-order：刷单页 chunk + 首屏 meta / data 并发；
+// - module：单品明细页（如 pop_spu_detail）chunk + init() 并行拉 manifest /
+//   汇总 / 首屏行，期间只有一行「加载中…」小字，必须有遮罩兜住（2026-11-28）。
 //
 // ⚠️ 名单与「目标视图 onMounted 里有没有 setNavigating(false)」必须成对出现：
 //    只加名单不复位 = 遮罩永久卡住；只复位不加名单 = 这里看似没事，其实遮罩
@@ -92,14 +100,29 @@ export const router = createRouter({
 // ⚠️ useUiStore() 必须在导航发生的**运行时**调用（此时 Pinia 已装配），
 //    不能放在模块顶层——模块顶层执行时机早于 Pinia 安装，会抛「no active Pinia」。
 router.beforeEach((to) => {
-  // 只对懒加载 chunk 的四个独立页点亮：其它导航本来就很快，
-  // 加遮罩反而会造成闪烁
+  // 整站登录门：仅在后端配了登录口令时生效（门控标志由 main.ts 首屏 /auth/status 设定）。
+  // 未配口令时本判定完全跳过，本地开发与现有验证脚本零影响。
+  // ⚠️ 只拦「去登录页以外的路由且本地无令牌」；已在登录页时必须放行，否则死循环。
   if (
+    isLoginGateActive() &&
+    to.name !== "login" &&
+    !getSessionToken()
+  ) {
+    const redirect = to.fullPath === "/" ? {} : { redirect: to.fullPath };
+    return { name: "login", query: redirect };
+  }
+
+  // 只对懒加载 chunk 且首屏要拉数据的页面点亮：其它导航本来就很快，
+  // 加遮罩反而会造成闪烁。
+  // module 路由要排除 ?bare=1 诊断模式：诊断页 onMounted 提前 return、
+  // 永远不会复位遮罩，点亮即卡死。
+  const isLazyPage =
     to.name === "spu-analysis" ||
     to.name === "inventory" ||
     to.name === "ops-daily" ||
-    to.name === "brush-order"
-  ) {
+    to.name === "brush-order" ||
+    to.name === "module";
+  if (isLazyPage && !(to.name === "module" && to.query.bare !== undefined)) {
     useUiStore().setNavigating(true);
   }
 });

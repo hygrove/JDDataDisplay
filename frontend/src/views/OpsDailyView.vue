@@ -22,6 +22,7 @@ import {
   fetchOpsDailyMeta,
   fetchOpsDailyRevision,
   exportOpsDailyXlsx,
+  postOpsDailyRefresh,
 } from "../api";
 import {
   FILTER_DEBOUNCE_MS,
@@ -56,6 +57,7 @@ import {
   shouldCloseMetricPanel,
   spanMom,
   type OpsDailyMeta,
+  type OpsDailyRefreshResult,
   type OpsDailyRow,
   type OpsMetric,
   type OpsMetricGroupView,
@@ -179,6 +181,18 @@ const formulaOpen = ref(false);
 const exporting = ref(false);
 const exportNote = ref("");
 
+/** ===== 手动刷新（参考刷单数据页，ADR-0034） =====
+ *  刷新状态四态：idle / running / done / error，与刷单页同一套胶囊语义。
+ *  按钮是「重读源文件夹」的模块级动作，⛔ 不加写口令（与刷单页同口径）。 */
+const refreshState = ref<"idle" | "running" | "done" | "error">("idle");
+const refreshMsg = ref("");
+/** 上次刷新时间戳；null = 本会话还没刷过 */
+const lastRefreshAt = ref<string | null>(null);
+/** 刷新按钮文案：运行中换字，避免「点了没反应」 */
+const refreshBtnText = computed<string>(() =>
+  refreshState.value === "running" ? "刷新中…" : "刷新数据"
+);
+
 /** ===== 编辑与多端同步（ADR-0022） =====
  *  lastRevision 是「前端已知的最新变更号」。自己的写成功后先更新它再重拉，
  *  否则轮询会把自己的写误判成「他人更新」而重复刷新。
@@ -198,6 +212,15 @@ let controller: AbortController | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 /** 请求序号：即使旧请求未被及时 abort，也不允许它覆盖新结果。 */
 let requestSeq = 0;
+/**
+ * 组件存活标志：卸载后置 false，异步收尾不再复位全局路由遮罩。
+ *
+ * @remarks
+ * beforeEach 在导航一开始就为**新页面**点亮遮罩，随后本组件才卸载；
+ * 若此处仍无条件 setNavigating(false)，会把新导航刚点亮的遮罩提前掐灭，
+ * 新页面加载期间就失去遮罩（2026-11-28 模块页加入遮罩名单后实测暴露）。
+ */
+let alive = true;
 
 /** 当前筛选条件（不含分页参数）。 */
 const baseQuery = computed<OpsQuery>(() => ({
@@ -396,7 +419,8 @@ async function loadData(): Promise<void> {
     applyError(e);
   } finally {
     // 路由守卫点亮的全局遮罩，在这里交棒收起（含失败 / 取消场景，不能卡住）。
-    ui.setNavigating(false);
+    // ⛔ 已卸载（用户切走、新导航已接管遮罩）时不得复位，见 alive 注释。
+    if (alive) ui.setNavigating(false);
   }
 }
 
@@ -404,7 +428,7 @@ async function loadData(): Promise<void> {
 async function bootstrap(): Promise<void> {
   void loadWriteState();
   const ok = await loadMeta();
-  ui.setNavigating(false);
+  if (alive) ui.setNavigating(false);
   if (ok && from.value && to.value) await loadData();
   else if (ok) state.value = "empty";
 }
@@ -422,6 +446,53 @@ async function loadWriteState(): Promise<void> {
     if (r.revision > lastRevision.value) lastRevision.value = r.revision;
   } catch {
     writeEnabled.value = false;
+  }
+}
+
+/**
+ * 手动刷新运营数据：重读月报 + 日报目录 → 重拉 meta / 当前视图。
+ *
+ * @remarks 两条与刷单页对齐的规则：
+ *   ① `loadMeta()` 只在 `!rangeSet` 时重新锚定默认整月区间——用户手选过区间
+ *      就原样保留，只有「数据截至」随新 `data_through` 更新（D13 语义，见 loadMeta）；
+ *   ② `ok=false` 时**不重拉页面**：数据没更新，重拉只会把旧数据再渲染一遍。
+ *
+ * @returns {Promise<void>}
+ * @example
+ * ```ts
+ * await refreshOpsDaily();
+ * ```
+ */
+async function refreshOpsDaily(): Promise<void> {
+  if (refreshState.value === "running") return;
+  refreshState.value = "running";
+  refreshMsg.value = "正在读取运营数据源文件…";
+  let r: OpsDailyRefreshResult;
+  try {
+    r = await postOpsDailyRefresh();
+  } catch (e) {
+    refreshState.value = "error";
+    refreshMsg.value = e instanceof Error ? e.message : "刷新请求失败";
+    return;
+  }
+  if (!r.ok) {
+    refreshState.value = "error";
+    refreshMsg.value = r.error || r.reason || "刷新失败";
+    return;
+  }
+  const ok = await loadMeta();
+  if (ok && from.value && to.value) {
+    await loadData();
+    refreshState.value = "done";
+    refreshMsg.value = r.reason;
+    lastRefreshAt.value = new Date().toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } else {
+    refreshState.value = "error";
+    refreshMsg.value = "数据已导入，但页面重拉失败";
   }
 }
 
@@ -656,7 +727,12 @@ onBeforeUnmount(() => {
     clearInterval(pollTimer);
     pollTimer = null;
   }
-  ui.setNavigating(false);
+  // ⛔ 这里**不复位**全局路由遮罩：走到本钩子时 beforeEach 已经为「新页面」
+  //    点亮了遮罩，复位会把它提前掐灭。遮罩的收起由新页面自己负责——
+  //    router.ts 的点亮名单覆盖了本页所有可能跳去的路由（module /
+  //    spu-analysis / inventory / brush-order），/login 走整页刷新天然归零，
+  //    所以不存在「点亮了却无人复位」的死角。
+  alive = false;
 });
 </script>
 
@@ -670,7 +746,44 @@ onBeforeUnmount(() => {
           数据截至 <strong>{{ meta?.data_through || "--" }}</strong>
         </p>
       </div>
-      <button class="od-btn-ghost" type="button" @click="useAllRange">全区间</button>
+      <!-- 手动刷新：重读月报 + 日报目录并入库（模块级动作，⛔ 不加写口令）。
+           描边蓝 = 辅助动作，与右下角实心蓝导出按钮区分主次。 -->
+      <div class="od-head-tools">
+        <span v-if="lastRefreshAt" class="od-refresh-time">上次刷新 {{ lastRefreshAt }}</span>
+        <button
+          type="button"
+          class="od-refresh-btn"
+          :disabled="refreshState === 'running'"
+          data-testid="ops-refresh-btn"
+          title="重新读取运营数据源文件（月报 + 日报）并入库，不跑 POP / 库存链路"
+          @click="refreshOpsDaily"
+        >
+          <span class="od-refresh-ico" :class="{ spinning: refreshState === 'running' }">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="23 4 23 10 17 10" />
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+            </svg>
+          </span>
+          <span>{{ refreshBtnText }}</span>
+        </button>
+        <button class="od-btn-ghost" type="button" @click="useAllRange">全区间</button>
+        <span
+          v-if="refreshState !== 'idle'"
+          class="od-refresh-pill"
+          :class="`is-${refreshState}`"
+          data-testid="ops-refresh-pill"
+        >
+          {{ refreshMsg }}
+        </span>
+      </div>
     </header>
 
     <!-- 错误 / 无权限：独立状态卡，带明确出口 -->
@@ -1167,6 +1280,88 @@ onBeforeUnmount(() => {
 }
 .od-sub strong { color: var(--color-text-3); font-weight: 600; }
 
+/* ---------- 手动刷新（页头右侧，参考刷单页 .brush-refresh-*） ---------- */
+.od-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.od-refresh-time {
+  font-size: calc(12px * var(--font-scale));
+  color: var(--color-text-5);
+  white-space: nowrap;
+}
+/* 描边蓝 = 辅助动作，与右下角实心蓝导出按钮区分主次 */
+.od-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-brand-border);
+  background: var(--color-surface);
+  color: var(--color-brand);
+  font-size: calc(12.5px * var(--font-scale));
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.od-refresh-btn svg {
+  width: 14px;
+  height: 14px;
+}
+.od-refresh-btn:hover:not(:disabled) {
+  background: var(--color-brand-tint);
+  border-color: var(--color-brand);
+}
+.od-refresh-btn:disabled {
+  background: var(--color-brand-tint);
+  color: var(--color-brand);
+  cursor: not-allowed;
+}
+.od-refresh-ico {
+  display: inline-flex;
+  align-items: center;
+}
+.od-refresh-ico.spinning svg {
+  animation: od-refresh-spin 0.8s linear infinite;
+}
+@keyframes od-refresh-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .od-refresh-ico.spinning svg {
+    animation: none;
+  }
+}
+/* 结果胶囊：成功=绿、失败=红、进行中=蓝（只走全局令牌，⛔ 写魔法色值） */
+.od-refresh-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: calc(12px * var(--font-scale));
+  white-space: nowrap;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.od-refresh-pill.is-running {
+  background: var(--color-brand-tint);
+  color: var(--color-brand);
+}
+.od-refresh-pill.is-done {
+  background: var(--color-success-tint);
+  color: var(--color-success-ink);
+}
+.od-refresh-pill.is-error {
+  background: var(--color-danger-tint);
+  color: var(--color-danger-ink);
+}
+
 /* D9 吸顶筛选栏：sticky 相对 .main（页面滚动容器），与 .od-scroll 内
    表格表头的 sticky 分属两个滚动容器，互不冲突。
    ⚠️ z-index 必须低于指标浮层 .od-panel(20)，否则会盖住下拉。 */
@@ -1264,6 +1459,7 @@ onBeforeUnmount(() => {
 .od-field select:focus-visible,
 .od-btn-ghost:focus-visible,
 .od-btn-primary:focus-visible,
+.od-refresh-btn:focus-visible,
 .od-link:focus-visible,
 .od-check input:focus-visible {
   outline: 2px solid var(--color-brand);
